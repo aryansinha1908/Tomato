@@ -5,8 +5,6 @@ Backend for order dispatch and live rider tracking.
 - **Live:** https://tomato-backend-kohl.vercel.app/health
 - **API docs:** https://tomato-backend-kohl.vercel.app/docs
 
-The design and build plan are in [`docs/development`](docs/development/README.md).
-
 ## Run it locally
 
 You need Node 24, a Postgres database and a Redis database. The free tiers of Neon and Upstash work.
@@ -67,7 +65,7 @@ Code works out the facts, Gemini only words them, and code checks the wording be
 
 ## Rate limits
 
-Too many requests get a 429 with a `Retry-After` header. Each customer can ask support 10 questions in a burst, then 10 a minute. Logins allow 30 tries a minute per account and address. Everything else has a limit far above normal use (300 requests a second per user), and the payment webhook has none. How it works: [rate limiting](docs/development/bonus-rate-limiting.md).
+Too many requests get a 429 with a `Retry-After` header. Each customer can ask support 10 questions in a burst, then 10 a minute. Logins allow 30 tries a minute per account and address. Everything else has a limit far above normal use (300 requests a second per user), and the payment webhook has none. How it works: [`rate-limit.ts`](src/api/middleware/rate-limit.ts).
 
 ## Simulator results
 
