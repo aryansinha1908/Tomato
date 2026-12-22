@@ -13,7 +13,7 @@
 - [ ] Check access as in M1, using the `Authorization` header.
 - [ ] Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`. Turn off compression here.
 - [ ] Subscribe to `order:{id}` **first** and hold incoming events, then send a `snapshot` from Postgres, then release the held ones. The other way round can lose an event in between.
-- [ ] Include the `order_events` ID in each status message, and skip any not newer than the snapshot. `dispatch.js` publishes `assigned` without an ID, so add one.
+- [ ] Include the `order_events` ID in each status message, and skip any not newer than the snapshot. `acceptOffer` in M4 doesn't publish anything yet, so add `assigned` there.
 - [ ] Once a rider is assigned, also subscribe to `rider:{riderId}` and send `location` and `eta` events.
 - [ ] End the stream at DELIVERED or CANCELLED, so customers can't keep watching the rider.
 - [ ] Close the stream ourselves after 4.5 minutes, because Vercel cuts it at 5. Send `retry: 1000` at the start, so browsers reconnect after a second and get a fresh snapshot.

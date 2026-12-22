@@ -51,7 +51,6 @@ Being assigned a rider is **not** a status. The order stays READY and `rider_id`
 ## Left for later
 - **Dispatch on READY (M4):** the worker will call `onOrderChange` and queue a dispatch job when an order moves to READY. Until then nothing listens. The sweep will also catch READY orders whose job was lost.
 - **Publishing to `order:{id}` (M5):** added with live tracking, with its subscribers and a plan for when Redis is down.
-- **Payment webhook (M6):** reuses `lockOrder` and `applyTransition`.
 
 ## Tests
 - `tests/orders/transitions.test.ts`: all 144 cases (6 from × 6 to × 4 roles) over HTTP. The rules are written out again in the test, so a change to the code's table must match them.

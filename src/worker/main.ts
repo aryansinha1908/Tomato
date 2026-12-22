@@ -1,9 +1,34 @@
+import { Worker, type Job } from 'bullmq';
 import { pool } from '../infra/postgres.js';
-import { redis } from '../infra/redis.js';
+import { blockingRedis, redis } from '../infra/redis.js';
 import { onShutdown } from '../infra/shutdown.js';
+import { QUEUE, type Jobs } from '../modules/dispatch/dispatch.queue.js';
+import { dispatch, expire } from '../modules/dispatch/dispatch.service.js';
+import { startSweeper } from './sweeper.js';
 
-// Background process, separate from the API. Dispatch jobs are added here in M4.
-onShutdown(async () => {});
-
+// Background process, separate from the API: finds riders for READY orders.
 await Promise.all([pool.query('SELECT 1'), redis.ping()]);
-console.log('Worker connected. No jobs yet.');
+
+const connection = blockingRedis();
+const worker = new Worker(
+  QUEUE,
+  async (job: Job) => {
+    if (job.name === 'dispatch') await dispatch((job.data as Jobs['dispatch']).orderId);
+    else if (job.name === 'expire') await expire((job.data as Jobs['expire']).offerId);
+    else throw new Error(`Unknown job: ${job.name}`);
+  },
+  // drainDelay: how long to wait before asking an empty queue again. New jobs still arrive at once.
+  // The default of 5 seconds would use up most of the free Redis quota while idle.
+  { connection, concurrency: 10, drainDelay: 60 },
+);
+worker.on('error', (err) => console.error('Worker:', err.message));
+// No retry needed: the sweep finds the order or offer in Postgres within a second or two.
+worker.on('failed', (job, err) => console.error(`Job ${job?.name} failed:`, err.message));
+
+const stopSweeper = startSweeper();
+console.log('Worker running');
+
+onShutdown(async () => {
+  await Promise.all([worker.close(), stopSweeper()]); // finishes current jobs first
+  connection.disconnect();
+});

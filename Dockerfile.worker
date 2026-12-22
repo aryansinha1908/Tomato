@@ -1,0 +1,9 @@
+# The worker, as a Vercel Daemon. Vercel builds this, so you don't need Docker.
+FROM node:24-slim
+WORKDIR /app
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
+COPY tsconfig.json ./
+COPY src ./src
+USER node
+CMD ["node", "--import", "tsx", "src/worker/main.ts"]

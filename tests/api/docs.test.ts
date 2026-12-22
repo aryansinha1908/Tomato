@@ -11,8 +11,10 @@ it('serves the docs page and the spec', async () => {
   const { body } = await call('GET', '/openapi.json');
   expect(Object.keys(body.paths)).toEqual([
     '/health', '/api/auth/register', '/api/auth/login', '/api/auth/me',
-    '/api/orders', '/api/orders/{id}', '/api/orders/{id}/status',
-    '/api/restaurants', '/api/restaurants/{id}/menu', '/api/eval/actors',
+    '/api/orders', '/api/orders/{id}', '/api/orders/{id}/status', '/api/payments/webhook',
+    '/api/restaurants', '/api/restaurants/{id}/menu',
+    '/api/riders/{id}/location', '/api/riders', '/api/riders/{id}/offers',
+    '/api/riders/{id}/offers/{offerId}/accept', '/api/eval/actors',
   ]);
   const login = body.paths['/api/auth/login'].post.requestBody.content['application/json'].schema;
   expect(login.required).toEqual(['email', 'password']);

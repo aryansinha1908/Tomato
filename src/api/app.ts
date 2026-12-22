@@ -1,15 +1,19 @@
 import express from 'express';
 import { docsRoutes } from '../docs/docs.routes.js';
 import { authRoutes } from '../modules/auth/auth.routes.js';
+import { dispatchRoutes } from '../modules/dispatch/dispatch.routes.js';
 import { evalRoutes } from '../modules/eval/eval.routes.js';
 import { healthRoutes } from '../modules/health/health.routes.js';
+import { locationRoutes } from '../modules/locations/location.routes.js';
 import { orderRoutes } from '../modules/orders/order.routes.js';
+import { paymentRoutes } from '../modules/payments/payment.routes.js';
 import { restaurantRoutes } from '../modules/restaurants/restaurant.routes.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 
 export function createApp({ evalHooks }: { evalHooks: boolean }) {
   const app = express();
   app.disable('x-powered-by');
+  app.use(paymentRoutes); // before express.json(): it needs the exact bytes that were signed
   app.use(express.json());
 
   app.use(healthRoutes);
@@ -17,6 +21,8 @@ export function createApp({ evalHooks }: { evalHooks: boolean }) {
   app.use(authRoutes);
   app.use(orderRoutes({ evalHooks }));
   app.use(restaurantRoutes);
+  app.use(locationRoutes);
+  app.use(dispatchRoutes);
   if (evalHooks) app.use(evalRoutes);
 
   // Last: anything unmatched is a 404, and every error passes through one handler.

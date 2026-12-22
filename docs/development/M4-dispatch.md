@@ -14,30 +14,37 @@
 3. It keeps riders with a free slot, sorted by how often they've been asked about this order, then distance.
 4. One transaction locks the order, inserts the offer and reserves the slot.
 5. **Accepted in time:** one transaction accepts the offer and sets `rider_id`.
-6. **No answer:** a delayed `expire` job closes the offer, frees the slot and queues dispatch again.
+6. **No answer:** a delayed `expire` job closes the offer, frees the slot and asks the next rider.
 7. Every second, `sweep()` retries waiting orders and repairs anything lost in a crash.
 
-## Steps
-- [ ] Read `reference/dispatch.js` line by line. Write a one-line comment of your own for each function.
-- [ ] Port it to TypeScript in `src/modules/dispatch`.
-- [ ] In `src/worker/main.ts`, route `dispatch` and `expire` jobs, and run `sweep()` every second without overlapping itself.
-- [ ] `GET /api/riders/:id/offers`: that rider's offers where `status = 'PENDING' AND expires_at > now()`, as `{"offers": [{"offer_id", "order_id"}]}`.
-- [ ] `POST /api/riders/:id/offers/:offerId/accept`: call `accept()` and map `ApiError` to the standard error format.
-- [ ] Validate `offerId` as a UUID. Right now a malformed one causes a Postgres error (a 500).
-- [ ] **Fix the 15-minute cut-off.** `sweep()` ignores orders READY for over 15 minutes, so such an order can wait forever even when a rider becomes free next door. Record a `NO_RIDER_AVAILABLE` event for ops once, and keep retrying every 30 seconds.
-- [ ] **Save free Redis commands:** give the BullMQ worker `drainDelay: 60`, and move the "remove silent riders" part of `sweep()` to once a minute. `nearby()` already ignores silent riders, so nothing else changes.
-- [ ] Shut the worker down cleanly on SIGTERM: finish current jobs, then exit.
+## Where it is
+Read them in this order, in `src/modules/dispatch`:
+1. `dispatch.service.ts`: `dispatch`, `offerToBest`, `sendOffer`, `closeOffer`, `expire`.
+2. `offer.service.ts`: `acceptOffer`, the only place a rider is assigned.
+3. `sweep.ts`: the safety net.
+4. `dispatch.queue.ts`: adds jobs.
+
+`src/worker/main.ts` runs the jobs, and `src/worker/sweeper.ts` runs the sweep every second, never two at once.
+
+## Endpoints
+- `GET /api/riders/:id/offers`: `{"offers": [{"offer_id", "order_id"}]}`, open offers only.
+- `POST /api/riders/:id/offers/:offerId/accept`: the order. Accepting again gives the same answer.
+  - 404 `OFFER_NOT_FOUND`: not this rider's offer. 403: not this rider's URL.
+  - 409 `OFFER_EXPIRED`: too late. 409 `OFFER_CANCELLED`: the order was cancelled.
+
+## What differs from `reference/dispatch.js`
+- **Long waits:** the reference stopped retrying after 15 minutes, so an order could wait forever. Now it records `NO_RIDER_AVAILABLE` once for ops and retries every 30 seconds.
+- **Sweep:** it searches once per restaurant, not once per order, and skips orders with no free rider nearby. 100 waiting orders at 3 restaurants cost a few Redis commands a second, not 200.
+- **Expiry:** the job looks for the next rider itself. Queueing another job would cost about 40 more Redis commands.
+- **Malformed offer ID:** 400. It was a 500.
+- **Idle worker:** `drainDelay: 60` cuts its Redis use from about 36,000 commands a day to 1,900.
+- **Redis down:** marking an order READY still works, within 2 seconds, and the sweep offers it later. When Redis returns, the API reconnects within about a second.
 
 ## Capacity in the simulator
 100 riders × 2 slots = 200, but there are 300 orders. At least 100 must wait for deliveries, so "no rider" always means retry, never fail.
 
-## If you use custom BullMQ job IDs later
-- IDs can't contain `:`.
-- A finished job that is still stored blocks a new one with the same ID. Use `removeOnComplete: true`.
-
-## Done when
-- The [G1 race tests](G1-race-tests.md) pass.
-- Killing the worker mid-run and restarting it still delivers every order.
+## Tests
+See [G1](G1-race-tests.md).
 
 ## Explain it back
 - **How do you prevent double assignment?** The order row is locked and the update needs `rider_id IS NULL`. Unique indexes allow one pending and one accepted offer per order. A `CHECK` stops a rider going over capacity.

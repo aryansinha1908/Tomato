@@ -1,8 +1,7 @@
-import { createApp } from './app.js';
 import { config } from '../config/index.js';
 import { onShutdown } from '../infra/shutdown.js';
+import app from '../server.js';
 
-const app = createApp({ evalHooks: config.EVAL_HOOKS_ENABLED });
 const server = app.listen(config.PORT, (err) => {
   if (err) {
     console.error('API could not start:', err.message);

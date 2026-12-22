@@ -20,22 +20,27 @@ So run the worker only while testing the live site and during judging. Scale it 
 
 ### Where the Redis commands go (measured with BullMQ 6)
 - **Idle worker:** about 36,000 a day by default, or 1,900 with `drainDelay: 60`. Jobs are still picked up at once.
-- **One ping:** 5 commands. 100 riders for 2 minutes is about 12,000; for an hour it's 360,000.
+- **One ping:** 3 commands. 100 riders for 2 minutes is about 7,200; for an hour it's 216,000.
 - **One job:** 3 to 5 commands sent, but 35 to 45 more run inside BullMQ's scripts. Check on the Upstash dashboard whether those are billed.
 
 Develop against a local Redis if you can. Check usage before judging.
 
+## Files
+- **`src/server.ts`:** exports the Express app. Vercel only looks in fixed places such as this one. Without it, the build "succeeds" with nothing in it and every page is a 404.
+- **`vercel.json`:** Express, the Singapore region (`sin1`, where the Neon database is), and one 1 GiB worker.
+- **`Dockerfile.worker`:** the worker's image. Vercel builds it, so you don't need Docker.
+- **`typeRoots` in `tsconfig.json`:** Vercel compiles with a config outside the project, and can't find Node's types without it.
+
 ## Steps
-- [ ] Install the CLI: `npm i -g vercel`.
-- [ ] Check in the Vercel docs which file names it detects as an Express app, and add a small entry file that exports `src/api/app.ts` if needed.
-- [ ] Add a `Dockerfile` for the worker. Vercel builds it, so you don't need Docker locally.
-- [ ] Declare the worker under `daemons` in `vercel.json`, with 1 instance and `1Gi` memory.
-- [ ] Use Neon's pooled URL for the app, and cap its autoscaling at the smallest size.
-- [ ] Set the environment variables. For judging: `EVAL_HOOKS_ENABLED=true` and `WEBHOOK_SECRET=whsec_aiopen_r2_test`.
-- [ ] Run `npm run migrate` against Neon before deploying code that needs the new tables.
+- [x] Add the files above. Checked by running Vercel's own build on a copy, then a full order through the built API and the worker. The image itself hasn't been built yet.
+- [ ] Keep one Vercel project, `tomato-backend`: it has the Neon variables. Remove `tomato`, or every push deploys twice and starts a second worker with no settings.
+- [ ] Add `REDIS_URL`, `JWT_SECRET`, `WEBHOOK_SECRET=whsec_aiopen_r2_test` and `EVAL_HOOKS_ENABLED=true` to it, for Production.
+- [ ] Run `npm run migrate` against the database it uses before deploying code that needs new tables.
+- [ ] Push to `main`. That deploys to production and starts the worker.
+- [ ] Cap Neon's autoscaling at the smallest size.
 - [ ] Turn off deployment protection for the production URL, so the tests can reach it.
 - [ ] Check streaming with `curl -N`. Events must arrive one by one.
-- [ ] Start and stop the worker with `vercel daemons scale worker <region>=1` and `=0`.
+- [ ] Update the CLI (`npm i -g vercel@latest`), then stop and start the worker with `vercel daemons scale worker sin1=0` and `sin1=1`.
 - [ ] After judging, turn the eval hooks off and change the webhook secret.
 
 ## Main README checklist

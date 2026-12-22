@@ -14,6 +14,9 @@ const schema = z.object({
   DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }).transform(verifyTls),
   REDIS_URL: z.url({ protocol: /^rediss?$/ }),
   JWT_SECRET: z.string().min(32),
+  WEBHOOK_SECRET: z.string().min(16),
+  // How long a rider has to accept an offer. Tests make it shorter.
+  OFFER_TTL_MS: z.coerce.number().int().min(100).default(30_000),
   EVAL_HOOKS_ENABLED: z.stringbool().default(false),
 });
 

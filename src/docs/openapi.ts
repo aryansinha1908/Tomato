@@ -1,7 +1,10 @@
 import { z } from 'zod';
 import { loginBody, registerBody, session, user } from '../modules/auth/auth.schema.js';
+import { offerList } from '../modules/dispatch/dispatch.schema.js';
 import { actors, actorsBody } from '../modules/eval/eval.schema.js';
+import { locationBody, riderStatus } from '../modules/locations/location.schema.js';
 import { createOrderBody, orderStatus, orderView, statusBody } from '../modules/orders/order.schema.js';
+import { paymentSucceeded, webhookReply } from '../modules/payments/payment.schema.js';
 import { menuItem, menuItemBody, restaurant } from '../modules/restaurants/restaurant.schema.js';
 
 // Built from the same Zod schemas that check requests, so the docs can't drift from the code.
@@ -174,6 +177,40 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
           },
         },
       },
+      '/api/payments/webhook': {
+        post: {
+          tags: ['Payments'],
+          summary: 'Payment events, sent by the payment provider',
+          description: [
+            'Signed with a shared secret instead of a login. The signature covers the timestamp, a dot and',
+            'the exact bytes of the body: HMAC-SHA256(secret, "<t>.<raw body>"), at most 5 minutes old.',
+            '',
+            'payment.succeeded marks the order as paid and moves it from PLACED to ACCEPTED. Sending the',
+            'same event again returns 200 and changes nothing. Other event types are ignored with 200.',
+          ].join('\n'),
+          parameters: [
+            {
+              name: 'X-Signature',
+              in: 'header',
+              required: true,
+              description: 't=<unix seconds>,v1=<hex HMAC-SHA256>',
+              schema: { type: 'string' },
+            },
+          ],
+          requestBody: body(paymentSucceeded, {
+            id: 'evt_1',
+            type: 'payment.succeeded',
+            data: { order_id: '0b8e2f6d-5a3c-4e71-8d94-6c1f7a2b3e58', amount: 240 },
+          }),
+          responses: {
+            200: reply('Received. `result` says what it did', webhookReply),
+            400: error('Signed, but the input is not valid'),
+            401: error('INVALID_SIGNATURE or SIGNATURE_EXPIRED'),
+            404: error('No such order'),
+            422: error('AMOUNT_MISMATCH: the amount is not the order total'),
+          },
+        },
+      },
       '/api/restaurants': {
         get: {
           tags: ['Restaurants'],
@@ -203,6 +240,58 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             201: reply('Added', menuItem),
             400: error('Input not valid'),
             403: error('Not your restaurant'),
+          },
+        },
+      },
+      '/api/riders/{id}/location': {
+        post: {
+          tags: ['Riders'],
+          summary: 'Send your position (riders, every 5 seconds)',
+          description: 'A rider who sends nothing for 60 seconds is offline and gets no offers.',
+          security: auth,
+          parameters: [idParam],
+          requestBody: body(locationBody, { lat: 12.9716, lng: 77.5946 }),
+          responses: {
+            204: { description: 'Saved' },
+            400: error('Input not valid. Latitude must be within ±85.05'),
+            401: error('Not logged in'),
+            403: error('Not your own account, or not a rider'),
+            503: error('Redis is down. Keep sending'),
+          },
+        },
+      },
+      '/api/riders': {
+        get: {
+          tags: ['Riders'],
+          summary: 'The 100 riders heard from most recently (admins)',
+          security: auth,
+          responses: { 200: reply('Riders, latest first', z.object({ riders: z.array(riderStatus) })), 403: error('Not an admin') },
+        },
+      },
+      '/api/riders/{id}/offers': {
+        get: {
+          tags: ['Riders'],
+          summary: 'Orders offered to you now',
+          description: 'Each offer can be accepted for 30 seconds. GET /api/orders/{order_id} shows its details.',
+          security: auth,
+          parameters: [idParam],
+          responses: { 200: reply('Open offers', offerList), 401: error('Not logged in'), 403: error('Not your own account') },
+        },
+      },
+      '/api/riders/{id}/offers/{offerId}/accept': {
+        post: {
+          tags: ['Riders'],
+          summary: 'Accept an offer',
+          description: 'Accepting the same offer again returns 200 and changes nothing.',
+          security: auth,
+          parameters: [idParam, { ...idParam, name: 'offerId' }],
+          responses: {
+            200: reply('The order, now assigned to you', orderView),
+            400: error('Not a valid id'),
+            401: error('Not logged in'),
+            403: error('Not your own account'),
+            404: error('You have no offer with this id'),
+            409: error('OFFER_EXPIRED: too late. OFFER_CANCELLED: the order was cancelled'),
           },
         },
       },

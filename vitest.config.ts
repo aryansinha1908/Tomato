@@ -3,9 +3,11 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     globalSetup: './tests/helpers/database.ts',
+    setupFiles: './tests/helpers/isolate.ts',
+    maxWorkers: 6, // some tests also start worker processes
     env: {
       NODE_ENV: 'test',
-      REDIS_URL: 'redis://127.0.0.1:1', // nothing here uses Redis yet
+      WEBHOOK_SECRET: 'only-for-tests-webhook',
       JWT_SECRET: 'only-for-tests-only-for-tests-only-for-tests',
     },
   },

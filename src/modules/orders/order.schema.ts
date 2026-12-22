@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { id, latitude, longitude } from '../../shared/validation.js';
+import { id, isObject, normalizePoint, point } from '../../shared/validation.js';
 
 export const orderStatus = z.enum(['PLACED', 'ACCEPTED', 'READY', 'PICKED_UP', 'DELIVERED', 'CANCELLED']);
 export type OrderStatus = z.infer<typeof orderStatus>;
@@ -7,7 +7,6 @@ export type OrderStatus = z.infer<typeof orderStatus>;
 // Caps keep the largest possible total (50 × 50 × 100,000) inside Postgres's int.
 export const price = z.number().int().min(0).max(100_000);
 const qty = z.number().int().min(1).max(50);
-const point = z.object({ lat: latitude, lng: longitude });
 
 const item = z
   .object({
@@ -38,9 +37,6 @@ export function createOrderBody({ evalHooks }: { evalHooks: boolean }) {
 }
 export type CreateOrderInput = z.output<ReturnType<typeof createOrderBody>>;
 
-const isObject = (v: unknown): v is Record<string, unknown> =>
-  typeof v === 'object' && v !== null && !Array.isArray(v);
-
 /**
  * The brief doesn't define the body and we can't ask, so accept the common spellings
  * and turn them into our one shape before validating. Anything unrecognised is dropped.
@@ -52,9 +48,7 @@ export function normalizeOrderBody(body: unknown): unknown {
   return {
     restaurant_id: body.restaurant_id ?? body.restaurantId,
     items: Array.isArray(items) ? items.map(normalizeItem) : items,
-    drop: isObject(drop)
-      ? { lat: drop.lat ?? drop.latitude, lng: drop.lng ?? drop.lon ?? drop.longitude }
-      : drop,
+    drop: normalizePoint(drop),
   };
 }
 

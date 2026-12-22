@@ -5,11 +5,12 @@ const valid = {
   DATABASE_URL: 'postgres://user:s3cret@localhost:5432/tomato',
   REDIS_URL: 'redis://localhost:6379',
   JWT_SECRET: 'x'.repeat(32),
+  WEBHOOK_SECRET: 'w'.repeat(16),
 };
 
 describe('parseConfig', () => {
   it('fills in defaults', () => {
-    expect(parseConfig(valid)).toMatchObject({ PORT: 3000, NODE_ENV: 'development' });
+    expect(parseConfig(valid)).toMatchObject({ PORT: 3000, NODE_ENV: 'development', OFFER_TTL_MS: 30_000 });
   });
 
   it('names every missing variable', () => {
