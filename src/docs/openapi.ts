@@ -5,6 +5,7 @@ import { actors, actorsBody } from '../modules/eval/eval.schema.js';
 import { locationBody, riderStatus } from '../modules/locations/location.schema.js';
 import { createOrderBody, orderStatus, orderView, statusBody } from '../modules/orders/order.schema.js';
 import { paymentSucceeded, webhookReply } from '../modules/payments/payment.schema.js';
+import { trackEvent } from '../modules/tracking/tracking.schema.js';
 import { menuItem, menuItemBody, restaurant } from '../modules/restaurants/restaurant.schema.js';
 
 // Built from the same Zod schemas that check requests, so the docs can't drift from the code.
@@ -174,6 +175,34 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             403: error('Not your order, not the assigned rider, or not your role'),
             404: error('No such order'),
             409: error('ILLEGAL_TRANSITION or PAYMENT_REQUIRED'),
+          },
+        },
+      },
+      '/api/orders/{id}/track': {
+        get: {
+          tags: ['Orders'],
+          summary: 'Follow an order live (server-sent events)',
+          description: [
+            'A stream that stays open: `curl -N -H "Authorization: Bearer <token>" <url>`.',
+            '',
+            'The first event is a snapshot. After it, one event per change: status, assigned, location (every',
+            'rider ping), eta, rider_offline. Each has the whole current state in the format below. A comment',
+            'line every 15 seconds keeps the connection open.',
+            '',
+            'It ends when the order is delivered or cancelled, and otherwise after 4.5 minutes. Connect again',
+            'to continue: you get a fresh snapshot.',
+          ].join('\n'),
+          security: auth,
+          parameters: [idParam],
+          responses: {
+            200: {
+              description: 'The events. This is the JSON in each `data:` line',
+              content: { 'text/event-stream': json(trackEvent, 'output')['application/json'] },
+            },
+            204: { description: 'Reconnected after the last event: there is nothing more to follow' },
+            401: error('Not logged in'),
+            403: error('Not your order'),
+            404: error('No such order'),
           },
         },
       },

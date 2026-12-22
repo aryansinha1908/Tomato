@@ -10,4 +10,9 @@ const server = app.listen(config.PORT, (err) => {
   console.log(`API listening on http://localhost:${config.PORT}`);
 });
 
-onShutdown(() => new Promise((resolve) => server.close(() => resolve())));
+onShutdown(async () => {
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  // Tracking streams stay open for minutes. Their apps reconnect, so don't wait for them.
+  setTimeout(() => server.closeAllConnections(), 3_000).unref();
+  await closed;
+});

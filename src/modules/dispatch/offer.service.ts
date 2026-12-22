@@ -1,6 +1,7 @@
 import { pool, tx } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
 import { addEvent, loadItems, lockOrder, type OrderRow, toView } from '../orders/order.queries.js';
+import { announceOrder } from '../tracking/tracking.channel.js';
 
 /** The offers this rider can still accept. */
 export async function listOffers(riderId: string): Promise<{ offer_id: string; order_id: string }[]> {
@@ -48,6 +49,7 @@ export async function acceptOffer(riderId: string, offerId: string) {
     await addEvent(db, orderId, 'RIDER_ASSIGNED', { offer_id: offerId, rider_id: riderId }, riderId);
     return rows[0];
   });
+  await announceOrder(order.id); // the customer sees their rider
   const items = await loadItems(pool, [order.id]);
   return toView(order, items.get(order.id)!);
 }

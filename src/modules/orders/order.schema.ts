@@ -91,6 +91,7 @@ export const orderView = z.object({
     z.object({ menu_item_id: id.nullable(), name: z.string(), unit_price: z.number().int(), qty: z.number().int() }),
   ),
   refund_due: z.boolean().meta({ description: 'Cancelled after it was paid' }),
+  promised_at: time.meta({ description: 'The first ETA, set when the order is accepted' }),
   placed_at: z.iso.datetime(),
   paid_at: time,
   accepted_at: time,

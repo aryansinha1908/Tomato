@@ -8,9 +8,12 @@ import { locationRoutes } from '../modules/locations/location.routes.js';
 import { orderRoutes } from '../modules/orders/order.routes.js';
 import { paymentRoutes } from '../modules/payments/payment.routes.js';
 import { restaurantRoutes } from '../modules/restaurants/restaurant.routes.js';
+import { trackingRoutes, type TrackingOptions } from '../modules/tracking/tracking.routes.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 
-export function createApp({ evalHooks }: { evalHooks: boolean }) {
+type AppOptions = { evalHooks: boolean; tracking?: TrackingOptions };
+
+export function createApp({ evalHooks, tracking }: AppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.use(paymentRoutes); // before express.json(): it needs the exact bytes that were signed
@@ -23,6 +26,7 @@ export function createApp({ evalHooks }: { evalHooks: boolean }) {
   app.use(restaurantRoutes);
   app.use(locationRoutes);
   app.use(dispatchRoutes);
+  app.use(trackingRoutes(tracking));
   if (evalHooks) app.use(evalRoutes);
 
   // Last: anything unmatched is a 404, and every error passes through one handler.

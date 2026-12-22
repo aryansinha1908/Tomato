@@ -10,6 +10,10 @@ export const redis = new Redis(config.REDIS_URL, { lazyConnect: true, commandTim
 // ioredis reconnects by itself; this only logs why it had to.
 redis.on('error', (err: Error) => console.error('Redis:', err.message));
 
+// For live tracking (see pubsub.ts): once a connection subscribes, it can't do anything else.
+export const subscriber = new Redis(config.REDIS_URL, { lazyConnect: true, maxRetriesPerRequest: null, retryStrategy });
+subscriber.on('error', (err: Error) => console.error('Redis subscriber:', err.message));
+
 /** For the worker: waiting for a job blocks the connection, so it needs its own, without a time limit. */
 export function blockingRedis(): Redis {
   const client = new Redis(config.REDIS_URL, { maxRetriesPerRequest: null, retryStrategy });

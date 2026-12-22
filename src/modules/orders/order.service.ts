@@ -3,6 +3,7 @@ import type pg from 'pg';
 import { pool, tx } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
 import type { AuthUser } from '../auth/token.js';
+import { secondsLeft } from './eta.js';
 import { emitOrderChange } from './order.events.js';
 import {
   addEvent,
@@ -204,6 +205,17 @@ const stampColumn = {
   CANCELLED: 'cancelled_at',
 } as const;
 
+/** The first ETA. An order that arrives later than this is late (M7). */
+async function promiseSeconds(db: Db, order: OrderRow): Promise<number> {
+  const { rows } = await db.query<{ lat: number; lng: number; prep_minutes: number }>(
+    'SELECT lat, lng, prep_minutes FROM restaurants WHERE id = $1',
+    [order.restaurant_id],
+  );
+  const { lat, lng, prep_minutes } = rows[0]!;
+  const drop = { lat: order.drop_lat, lng: order.drop_lng };
+  return secondsLeft({ status: 'ACCEPTED', accepted_at: null, prep_minutes, pickup: { lat, lng }, drop }, null)!;
+}
+
 /**
  * Moves a locked order to `to` and does what that move requires. Callers check the move is
  * allowed first. Also used by the payment webhook (M6).
@@ -215,9 +227,12 @@ export async function applyTransition(
   actorId: string | null,
   data: object = {},
 ): Promise<OrderRow> {
+  const promise = to === 'ACCEPTED' ? await promiseSeconds(db, order) : null;
   const { rows } = await db.query<OrderRow>(
-    `UPDATE orders SET status = $2, ${stampColumn[to]} = now() WHERE id = $1 RETURNING *`,
-    [order.id, to],
+    `UPDATE orders SET status = $2, ${stampColumn[to]} = now(),
+            promised_at = coalesce(now() + $3::float * interval '1 second', promised_at)
+      WHERE id = $1 RETURNING *`,
+    [order.id, to, promise],
   );
   await addEvent(db, order.id, 'STATUS_CHANGED', { from: order.status, to, ...data }, actorId);
 

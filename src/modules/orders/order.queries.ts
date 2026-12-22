@@ -80,6 +80,7 @@ export function toView(o: OrderRow, items: ItemRow[]) {
     drop: { lat: o.drop_lat, lng: o.drop_lng },
     items,
     refund_due: o.status === 'CANCELLED' && o.paid_at !== null,
+    promised_at: o.promised_at,
     placed_at: o.placed_at,
     paid_at: o.paid_at,
     accepted_at: o.accepted_at,

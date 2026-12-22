@@ -7,35 +7,54 @@
 - **Why not WebSocket?** Data only flows from server to customer. SSE is plain HTTP and works with `curl -N`.
 - **Why pub/sub?** The ping may arrive at a different API process from the one holding the customer's connection.
 
+## How it works
+```
+status change or accept          rider ping
+        |                            |
+  Postgres commit                    |
+  (order_events row)                 |
+        |                            |
+  publish order:{id}          publish rider:{id}
+        +------------ Redis ---------+
+                        |
+         API process holding the customer's stream
+                        |
+     order message: read the new order_events rows, send each one
+     rider message: send the position with a new ETA
+```
+The order message is empty: it only says "look". What the customer sees comes from `order_events`, the order's history in Postgres. The stream remembers the last row it sent and asks for the rows after it. So a lost, repeated or late Redis message can't lose, repeat or reorder a status.
+
 ## Steps
 
-### Stream: `GET /api/orders/:id/track`
-- [ ] Check access as in M1, using the `Authorization` header.
-- [ ] Headers: `Content-Type: text/event-stream`, `Cache-Control: no-cache`, `X-Accel-Buffering: no`. Turn off compression here.
-- [ ] Subscribe to `order:{id}` **first** and hold incoming events, then send a `snapshot` from Postgres, then release the held ones. The other way round can lose an event in between.
-- [ ] Include the `order_events` ID in each status message, and skip any not newer than the snapshot. `acceptOffer` in M4 doesn't publish anything yet, so add `assigned` there.
-- [ ] Once a rider is assigned, also subscribe to `rider:{riderId}` and send `location` and `eta` events.
-- [ ] End the stream at DELIVERED or CANCELLED, so customers can't keep watching the rider.
-- [ ] Close the stream ourselves after 4.5 minutes, because Vercel cuts it at 5. Send `retry: 1000` at the start, so browsers reconnect after a second and get a fresh snapshot.
-- [ ] Every 15 seconds, send a heartbeat and re-read the status from Postgres. Pub/sub messages can be lost.
-- [ ] Use **one** Redis subscriber connection per API process and share it between all streams.
-- [ ] Clean up subscriptions when the client disconnects.
+### Stream: `GET /api/orders/:id/track` (`src/modules/tracking/`)
+- [x] Check access as in M1, using the `Authorization` header, before the stream starts. So a 403 or 404 is a normal JSON error.
+- [x] Send a `snapshot` from Postgres, then subscribe to `order:{id}`, then read the history once more. That last read covers anything that happened in between.
+- [x] Once a rider is assigned, also subscribe to `rider:{riderId}` and send a `location` event for every ping.
+- [x] Every event has the whole current state: status, rider, position and ETA. An app only needs to draw the latest one.
+- [x] End the stream at DELIVERED or CANCELLED, so customers can't keep watching the rider.
+- [x] Close the stream ourselves after 4.5 minutes, because Vercel cuts it at 5. `retry: 1000` tells browsers to reconnect after a second.
+- [x] Every 15 seconds, send a heartbeat and read the history. Pub/sub messages can be lost.
+- [x] Use **one** Redis subscriber connection per API process and share it between all streams (`src/infra/pubsub.ts`).
+- [x] Clean up subscriptions when the stream ends.
 
-### ETA
-- [ ] Travel time = straight-line distance × 1.3 ÷ 25 km/h.
-- [ ] **Before pickup:** the longer of remaining prep time and rider → restaurant, plus restaurant → customer, plus a handover buffer.
-- [ ] **No rider yet:** add an allowance for finding one.
-- [ ] **After pickup:** rider → customer, plus a small buffer.
-- [ ] Recompute on each ping. Send `eta_seconds` and `eta_at`.
-- [ ] If the rider goes silent, keep the last ETA and send `rider_online: false`.
-- [ ] Set `promised_at` to the first ETA when the order is ACCEPTED. M7 uses it to decide what "late" means.
+### ETA (`src/modules/orders/eta.ts`)
+- [x] Travel time = straight-line distance × 1.3 ÷ 25 km/h.
+- [x] **Before READY:** the prep time that is left, plus 5 minutes to find a rider, plus restaurant → customer, plus 2 minutes for the handover. We look for a rider only once the food is ready.
+- [x] **READY with a rider:** rider → restaurant → customer, plus the handover.
+- [x] **After pickup:** rider → customer, plus the handover.
+- [x] Work it out again on each ping. Send `eta_seconds` and `eta_at`.
+- [x] If the rider goes silent, send `rider_offline` once and keep the last ETA.
+- [x] If nothing happens but time passes (a slow kitchen, no free rider), send an `eta` event when it has slipped by a minute.
+- [x] Set `promised_at` to the first ETA when the order is ACCEPTED. M7 uses it to decide what "late" means.
 
 ## Done when
-- A test client sees snapshot → assigned → location → picked up → delivered, in order.
-- The ETA falls as the rider approaches.
-- Two API processes work: ping one, stream from the other.
+- [x] A test client sees snapshot → assigned → location → picked up → delivered, in order.
+- [x] The ETA falls as the rider approaches.
+- [x] Two API processes work: ping one, stream from the other (`tests/tracking/processes.test.ts`).
+- [ ] The same on the live site, with events arriving one by one.
 
 ## Explain it back
-- Why subscribe before sending the snapshot?
+- Why is the Redis message empty? (Redis suggests, Postgres decides.)
+- What if the status changes between the snapshot and the subscription?
 - What happens when a customer's phone drops and reconnects? (They get a fresh snapshot, so nothing needs replaying.)
-- Known limit: with 2 orders on one rider, the ETA ignores the other stop.
+- Known limits: with 2 orders on one rider, the ETA ignores the other stop. On Vercel, a stream whose customer left may stay open until its 4.5 minutes are over.

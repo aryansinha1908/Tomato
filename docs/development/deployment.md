@@ -32,13 +32,13 @@ Develop against a local Redis if you can. Check usage before judging.
 - **`typeRoots` in `tsconfig.json`:** Vercel compiles with a config outside the project, and can't find Node's types without it.
 
 ## Steps
-- [x] Add the files above. Checked by running Vercel's own build on a copy, then a full order through the built API and the worker. The image itself hasn't been built yet.
-- [ ] Keep one Vercel project, `tomato-backend`: it has the Neon variables. Remove `tomato`, or every push deploys twice and starts a second worker with no settings.
-- [ ] Add `REDIS_URL`, `JWT_SECRET`, `WEBHOOK_SECRET=whsec_aiopen_r2_test` and `EVAL_HOOKS_ENABLED=true` to it, for Production.
-- [ ] Run `npm run migrate` against the database it uses before deploying code that needs new tables.
-- [ ] Push to `main`. That deploys to production and starts the worker.
-- [ ] Cap Neon's autoscaling at the smallest size.
-- [ ] Turn off deployment protection for the production URL, so the tests can reach it.
+- [x] Add the files above. Checked by running Vercel's own build on a copy, then a full order through the result.
+- [x] Keep one Vercel project, `tomato-backend`: it has the Neon variables. Remove `tomato`, or every push deploys twice and starts a second worker with no settings.
+- [x] Add `REDIS_URL`, `JWT_SECRET`, `WEBHOOK_SECRET=whsec_aiopen_r2_test` and `EVAL_HOOKS_ENABLED=true` to it, for Production.
+- [x] Run `npm run migrate` against the database it uses before deploying code that needs new tables.
+- [x] Push to `main`. That deploys to production and starts the worker.
+- [ ] Cap Neon's autoscaling at the smallest size, 0.25. Neon was added through Vercel, so its settings are there: **Storage** → the database → **Settings** → **Change Configuration**.
+- [x] The production URL answers without a Vercel login.
 - [ ] Check streaming with `curl -N`. Events must arrive one by one.
 - [ ] Update the CLI (`npm i -g vercel@latest`), then stop and start the worker with `vercel daemons scale worker sin1=0` and `sin1=1`.
 - [ ] After judging, turn the eval hooks off and change the webhook secret.

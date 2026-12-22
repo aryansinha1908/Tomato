@@ -14,6 +14,7 @@
     "create-admin": "tsx --env-file-if-exists=.env scripts/create-admin.ts",
     "pay": "tsx --env-file-if-exists=.env scripts/mock-payment.ts",
     "load:pings": "tsx scripts/load-pings.ts",
+    "simulate": "tsx --env-file-if-exists=.env scripts/simulate.ts",
     "typecheck": "tsc",
     "test": "vitest run"
   },

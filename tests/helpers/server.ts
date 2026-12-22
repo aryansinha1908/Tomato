@@ -16,7 +16,7 @@ export function serve(app: Express) {
   });
   afterAll(() => close());
 
-  return async (method: string, path: string, { body, raw, token, headers }: Options = {}) => {
+  const call = async (method: string, path: string, { body, raw, token, headers }: Options = {}) => {
     const res = await fetch(base + path, {
       method,
       headers: {
@@ -30,4 +30,5 @@ export function serve(app: Express) {
     const isJson = res.headers.get('content-type')?.includes('json');
     return { status: res.status, headers: res.headers, body: isJson ? JSON.parse(text) : text };
   };
+  return Object.assign(call, { url: (path: string) => base + path });
 }

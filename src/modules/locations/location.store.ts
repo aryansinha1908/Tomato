@@ -9,6 +9,9 @@ export const ONLINE_MS = 60_000;
 const FORGET_MS = 24 * 60 * 60 * 1000;
 
 export type NearbyRider = { id: string; distance: number };
+export type Position = { lat: number; lng: number; at: number };
+
+export const riderChannel = (riderId: string) => `rider:${riderId}`;
 
 /** One round trip. Pipelined commands report errors one by one, without throwing, so look at each. */
 async function run(commands: ReturnType<typeof redis.pipeline>): Promise<void> {
@@ -22,7 +25,7 @@ export async function savePing(riderId: string, lat: number, lng: number): Promi
       .pipeline()
       .geoadd(GEO, lng, lat, riderId) // Redis wants longitude first
       .zadd(SEEN, now, riderId)
-      .publish(`rider:${riderId}`, JSON.stringify({ lat, lng, at: now })), // for live tracking (M5)
+      .publish(riderChannel(riderId), JSON.stringify({ lat, lng, at: now } satisfies Position)), // for live tracking
   );
 }
 
@@ -38,6 +41,13 @@ export async function nearby(lat: number, lng: number, km: number): Promise<Near
   return hits
     .filter((_, i) => Number(seen[i] ?? 0) > cutoff)
     .map(([id, distance]) => ({ id, distance: Math.round(Number(distance) * 1000) }));
+}
+
+/** Where this rider was at their last ping, or null if that is too long ago. */
+export async function lastPosition(riderId: string): Promise<Position | null> {
+  const [found, seen] = await Promise.all([redis.geopos(GEO, riderId), redis.zscore(SEEN, riderId)]);
+  const at = found[0];
+  return at && seen ? { lat: Number(at[1]), lng: Number(at[0]), at: Number(seen) } : null;
 }
 
 /** The riders heard from most recently, newest first, including those now offline. */
