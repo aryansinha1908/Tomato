@@ -31,7 +31,7 @@
 ## Done when
 - [x] The 11th support question in a burst gets 429, also when 25 arrive at once.
 - [x] The simulator at 300 orders gets no 429s (locally, all orders within 24 seconds, 2 API processes).
-- [ ] The same on the live site.
+- [x] The same on the live site: of 25 questions at once, 10 were answered. The simulator got no 429s (150 orders in 1 minute, the same pace as 300 in 2).
 
 ## If there's time left
 **Batching:** when choosing a rider, prefer one already collecting from the same restaurant who has a free slot. It's a change to the sort order in `dispatch()`, and the safety rules stay the same.

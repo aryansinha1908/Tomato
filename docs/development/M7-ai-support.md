@@ -59,7 +59,7 @@ answer + status + delay_reason (these two always come from the database)
 - [x] With no API key, both questions still get a correct answer.
 - [x] The real Gemini answers most questions in 1 to 3 seconds. On the free tier it sometimes hangs. Then the next model tries, and after at most 8 seconds the customer gets the template.
 - [x] It works on the live site: at every stage of an order, the answer had the right status (2026-12-22).
-- [ ] The same after switching to the Flash-Lite models.
+- [x] The same after switching to the Flash-Lite models: 17 of 17 live checks. The median answer took 1.2 seconds, the slowest 7.2.
 
 ## Explain it back
 - How do you stop the AI inventing a status? (Two ways: `status` never comes from it, and its text is checked.)

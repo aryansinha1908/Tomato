@@ -3,13 +3,14 @@
 const $ = (id) => document.getElementById(id);
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-// Far from Bengaluru on purpose. Dispatch offers orders to riders within 8 km, so riders left online
-// here can never take an order from another test, such as the judges' simulator.
-const CENTRE = { lat: 15.335, lng: 76.46 };
+// Every city gets its own random spot, because dispatch offers orders to riders within 8 km, and riders
+// stay online for 60 seconds after their page closes. On one shared spot, orders would go to the riders of
+// an older city, who never answer. The area is far from Bengaluru, where the judges' simulator may run.
+const newSpot = () => ({ lat: 15 + Math.random() * 10, lng: 74 + Math.random() * 8 });
 const M_PER_DEG = 111_320;
-const LNG_SCALE = Math.cos((CENTRE.lat * Math.PI) / 180);
-const toMap = ({ lat, lng }) => ({ x: (lng - CENTRE.lng) * M_PER_DEG * LNG_SCALE, y: (CENTRE.lat - lat) * M_PER_DEG });
-const toPlace = ({ x, y }) => ({ lat: CENTRE.lat - y / M_PER_DEG, lng: CENTRE.lng + x / (M_PER_DEG * LNG_SCALE) });
+const lngScale = (spot) => Math.cos((spot.lat * Math.PI) / 180);
+const toMap = ({ lat, lng }) => ({ x: (lng - centre.lng) * M_PER_DEG * lngScale(centre), y: (centre.lat - lat) * M_PER_DEG });
+const toPlace = ({ x, y }, spot = centre) => ({ lat: spot.lat - y / M_PER_DEG, lng: spot.lng + x / (M_PER_DEG * lngScale(spot)) });
 const metres = (a, b) => Math.hypot(toMap(a).x - toMap(b).x, toMap(a).y - toMap(b).y);
 
 const METRES_PER_TICK = 110; // a tick is a second: about 15 times faster than a scooter in traffic
@@ -19,9 +20,11 @@ const PING_EVERY_MS = 10_000; // when standing still. Riders count as offline af
 
 const saved = JSON.parse(localStorage.getItem('tomato-playground') ?? '{}');
 let city = saved.city ?? null; // { customer, restaurants, riders }, each with id, name and token
+let centre = saved.centre ?? { lat: 15.335, lng: 76.46 }; // the middle of the map. Older saved cities are all here
 let secret = saved.secret ?? 'whsec_aiopen_r2_test'; // the public test value from .env.example
 let selected = saved.selected ?? null; // the order on the ticket
-let drop = saved.drop ?? toPlace({ x: 900, y: 900 }); // where the next order goes
+const FIRST_DROP = { x: 900, y: 900 };
+let drop = saved.drop ?? toPlace(FIRST_DROP); // where the next order goes
 let orders = [];
 let live = null; // the newest event from the tracking stream of the selected order
 let chosenRider = null; // a click on the map moves this rider
@@ -29,7 +32,7 @@ let offers = []; // { offer_id, order_id, rider, since }
 let admin = null; // token. Kept in memory only
 let blocked = false; // the server refuses our logins
 
-const save = () => localStorage.setItem('tomato-playground', JSON.stringify({ city, secret, selected, drop }));
+const save = () => localStorage.setItem('tomato-playground', JSON.stringify({ city, centre, secret, selected, drop }));
 const isOver = (order) => order.status === 'DELIVERED' || order.status === 'CANCELLED';
 const short = (id) => id.slice(0, 4);
 const restaurantOf = (order) => city.restaurants.find((r) => r.id === order.restaurant_id);
@@ -127,6 +130,7 @@ async function act(button, work) {
 
 async function createCity() {
   const run = crypto.randomUUID().slice(0, 8);
+  const spot = newSpot();
   const register = async (role, name, extra = {}) => {
     const body = { role, name, email: `${name.toLowerCase().replaceAll(' ', '.')}.${run}@example.com`, password: crypto.randomUUID(), ...extra };
     const res = await call(name, 'POST', '/api/auth/register', { body });
@@ -134,7 +138,7 @@ async function createCity() {
     return { id: res.body.user.id, name, token: res.body.token };
   };
   const restaurant = async (name, place, prep_minutes, dishes) => {
-    const position = toPlace(place);
+    const position = toPlace(place, spot);
     const made = { ...(await register('restaurant', name, { ...position, prep_minutes })), ...position, prep_minutes };
     const menu = [];
     for (const [dish, price] of dishes) {
@@ -144,7 +148,7 @@ async function createCity() {
     }
     return { ...made, menu };
   };
-  const rider = async (name, place) => ({ ...(await register('rider', name)), ...toPlace(place), online: true });
+  const rider = async (name, place) => ({ ...(await register('rider', name)), ...toPlace(place, spot), online: true });
 
   const [customer, ...rest] = await Promise.all([
     register('customer', 'Asha'),
@@ -156,6 +160,8 @@ async function createCity() {
     rider('Farah', { x: 2300, y: 500 }),
   ]);
   city = { customer, restaurants: rest.slice(0, 2), riders: rest.slice(2) };
+  centre = spot;
+  drop = toPlace(FIRST_DROP);
   [orders, offers, selected, chosenRider, live, blocked] = [[], [], null, null, null, false];
   stream?.abort();
   save();
