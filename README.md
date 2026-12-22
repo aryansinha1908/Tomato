@@ -20,6 +20,12 @@ npm run dev              # API, at http://localhost:3000/health
 npm run dev:worker       # worker: finds riders for orders. Run it in a second terminal
 ```
 
+## Try it in the browser
+
+Open http://localhost:3000/playground (with `EVAL_HOOKS_ENABLED=true`). It's a rough page for testing: one click registers a customer, 2 restaurants and 3 riders. Then you place an order and play every part yourself, or switch on Autopilot and watch. It uses only the public API and shows every request it makes.
+
+If payments are refused, copy your `WEBHOOK_SECRET` into Settings on the page.
+
 ## Follow an order live
 
 `GET /api/orders/:id/track` is a stream of server-sent events that stays open:

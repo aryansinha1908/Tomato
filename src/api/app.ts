@@ -10,6 +10,7 @@ import { paymentRoutes } from '../modules/payments/payment.routes.js';
 import { restaurantRoutes } from '../modules/restaurants/restaurant.routes.js';
 import { supportRoutes, type SupportOptions } from '../modules/support/support.routes.js';
 import { trackingRoutes, type TrackingOptions } from '../modules/tracking/tracking.routes.js';
+import { playgroundRoutes } from '../playground/playground.routes.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 
 type AppOptions = { evalHooks: boolean; tracking?: TrackingOptions; support?: SupportOptions };
@@ -30,7 +31,7 @@ export function createApp({ evalHooks, tracking, support }: AppOptions) {
   app.use(dispatchRoutes);
   app.use(trackingRoutes(tracking));
   app.use(supportRoutes(support));
-  if (evalHooks) app.use(evalRoutes);
+  if (evalHooks) app.use(evalRoutes, playgroundRoutes);
 
   // Last: anything unmatched is a 404, and every error passes through one handler.
   app.use(notFound);

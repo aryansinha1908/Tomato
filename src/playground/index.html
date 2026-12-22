@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tomato playground</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ccircle cx='8' cy='9' r='6.5' fill='%23c92a1b'/%3E%3Cpath d='M8 5 4.5 2.5M8 5l3.5-2.5M8 5V1' stroke='%231f7a4d' stroke-width='2'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/playground/style.css">
+  <script type="module" src="/playground/app.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Tomato playground</h1>
+    <p id="health" role="status">Checking the server…</p>
+    <label class="switch"><input type="checkbox" id="autopilot"> Autopilot</label>
+    <details class="menu">
+      <summary>Settings</summary>
+      <div>
+        <label>Webhook secret <input id="secret" autocomplete="off" spellcheck="false"></label>
+        <p>Signs the test payments. It must match <code>WEBHOOK_SECRET</code> on the server.</p>
+        <button id="new-city">Start a new city</button>
+        <p>Registers a new customer, 2 restaurants and 3 riders. The old ones stay in the database.</p>
+      </div>
+    </details>
+  </header>
+
+  <p id="notice" role="alert" hidden></p>
+
+  <section id="welcome" hidden>
+    <h2>Set up a test city</h2>
+    <p>This registers a customer, 2 restaurants with menus and 3 riders through the real API. Then you place an order and play every part yourself, or switch on Autopilot and watch.</p>
+    <button id="first-city" class="primary">Create the city</button>
+  </section>
+
+  <main hidden>
+    <section class="map" aria-label="Map">
+      <svg id="map" viewBox="-3000 -2000 6000 4000" preserveAspectRatio="xMidYMid slice"></svg>
+      <p id="map-hint"></p>
+    </section>
+
+    <aside>
+      <form id="order-form">
+        <h2>New order</h2>
+        <label>Restaurant <select id="restaurant"></select></label>
+        <fieldset id="dishes"><legend>Dishes</legend></fieldset>
+        <div class="row">
+          <button class="customer">Place order</button>
+          <button class="quiet" id="twice" type="button" title="Sends the same Idempotency-Key twice at the same moment. Only one order may appear.">Place it twice at once</button>
+        </div>
+      </form>
+      <article id="ticket" hidden>
+        <div id="ticket-main"></div>
+        <h3>Ask support</h3>
+        <form id="ask">
+          <input id="question" value="Where is my order?" maxlength="500" aria-label="Question" required>
+          <button class="customer">Ask</button>
+        </form>
+        <div id="answer" aria-live="polite" hidden></div>
+      </article>
+    </aside>
+
+    <section class="orders"><h2>Orders</h2><div id="orders"></div></section>
+    <section class="riders"><h2>Riders</h2><div id="riders"></div></section>
+    <section class="ops">
+      <h2>Operations</h2>
+      <form id="admin-form">
+        <p>Log in as an admin to see late orders and all riders. Make one with <code>npm run create-admin</code>.</p>
+        <label>Email <input id="admin-email" type="email" autocomplete="username" required></label>
+        <label>Password <input id="admin-password" type="password" autocomplete="current-password" required></label>
+        <button>Log in</button>
+      </form>
+      <div id="ops"></div>
+    </section>
+    <section class="log"><h2>Requests</h2><p>Newest first. Open one to see what was sent and what came back. Pings and polling are left out unless they fail.</p><div id="log"></div></section>
+  </main>
+</body>
+</html>
