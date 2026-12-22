@@ -52,17 +52,17 @@ flowchart TB
 
 ## Results
 
-100 riders and 300 orders in 2 minutes, against the live site (2026-12-22):
+100 riders and 300 orders in 2 minutes, against the live site with everything switched on (2026-12-23):
 
 ```
-Delivered               300 of 300 in 189 s
+Delivered               300 of 300 in 213 s
 Double assignments      0
 Riders over capacity    0
 Duplicate orders        0
-Late accepts refused    17 of 17
-READY to first offer    median 656 ms, p95 1134 ms (riders ask once a second)
-Tracking streams        30 of 30 complete and in order, delivery shown after median 128 ms
-Unexpected answers      none (22,000 requests)
+Late accepts refused    24 of 24
+READY to first offer    median 622 ms, p95 1112 ms (riders ask once a second)
+Tracking streams        30 of 30 complete and in order, delivery shown after median 131 ms
+Unexpected answers      none (25,500 requests)
 ```
 
 The tests go further: 300 orders at once, every job queued three times, every accept sent twice, and both workers killed halfway. Still 300 delivered and none assigned twice ([race test](tests/dispatch/race.test.ts)).
