@@ -1,4 +1,4 @@
-import { pool } from './db.js';
+import { pool } from './postgres.js';
 import { redis } from './redis.js';
 
 // Hosts send SIGTERM before stopping a process. Finish current work, then exit.

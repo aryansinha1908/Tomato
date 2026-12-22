@@ -27,6 +27,7 @@ Develop against a local Redis if you can. Check usage before judging.
 
 ## Steps
 - [ ] Install the CLI: `npm i -g vercel`.
+- [ ] Check in the Vercel docs which file names it detects as an Express app, and add a small entry file that exports `src/api/app.ts` if needed.
 - [ ] Add a `Dockerfile` for the worker. Vercel builds it, so you don't need Docker locally.
 - [ ] Declare the worker under `daemons` in `vercel.json`, with 1 instance and `1Gi` memory.
 - [ ] Use Neon's pooled URL for the app, and cap its autoscaling at the smallest size.

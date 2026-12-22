@@ -1,4 +1,4 @@
-import { parseConfig, type Config } from './config.js';
+import { parseConfig, type Config } from './schema.js';
 
 function load(): Config {
   try {

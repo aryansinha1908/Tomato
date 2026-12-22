@@ -20,7 +20,7 @@
 ## Steps
 - [ ] Read `reference/dispatch.js` line by line. Write a one-line comment of your own for each function.
 - [ ] Port it to TypeScript in `src/modules/dispatch`.
-- [ ] In `worker.ts`, route `dispatch` and `expire` jobs, and run `sweep()` every second without overlapping itself.
+- [ ] In `src/worker/main.ts`, route `dispatch` and `expire` jobs, and run `sweep()` every second without overlapping itself.
 - [ ] `GET /api/riders/:id/offers`: that rider's offers where `status = 'PENDING' AND expires_at > now()`, as `{"offers": [{"offer_id", "order_id"}]}`.
 - [ ] `POST /api/riders/:id/offers/:offerId/accept`: call `accept()` and map `ApiError` to the standard error format.
 - [ ] Validate `offerId` as a UUID. Right now a malformed one causes a Postgres error (a 500).

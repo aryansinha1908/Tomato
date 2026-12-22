@@ -7,30 +7,31 @@
 - **Authentication vs authorisation:** who you are (401 if unknown) vs what you may do (403 if not allowed).
 - **Role isn't enough.** A customer may only see *their own* order. Check ownership too.
 
-## Steps
-- [ ] `POST /api/auth/register` and `/login`, with bcrypt password hashes.
-- [ ] Never allow `role: "admin"` at registration. Create admins with a seed script.
-- [ ] `requireAuth` middleware: verify the token, pin the algorithm to HS256, set `req.user = { id, role }`.
-- [ ] `requireRole(...)` middleware, plus ownership checks: the `:id` in `/api/riders/:id/...` must equal the token's user ID.
-- [ ] Order access: its customer, its restaurant, its assigned rider, or an admin. Everyone else gets 403.
-- [ ] `validate(schema)` middleware using Zod for body, params and query. Validate every `:id` as a UUID; otherwise Postgres throws on a malformed one and the caller sees a 500.
-- [ ] One error handler, one format:
+## Done
+- [x] `POST /api/auth/register`, `POST /api/auth/login` and `GET /api/auth/me`. Passwords are stored as bcrypt hashes.
+- [x] Registering as `admin` is refused. `npm run create-admin` makes one.
+- [x] `requireAuth`: checks the token and accepts only HS256. Tokens last 24 hours.
+- [x] `requireRole(...)`: 403 for the wrong role. `requireSelf`: 403 unless the `:id` in the URL is your own.
+- [x] `validate(schema, input)`: a 400 listing every problem. Malformed IDs stop here.
+- [x] One error handler, one format:
   ```json
   { "error": { "code": "ORDER_NOT_FOUND", "message": "Order not found", "details": [] } }
   ```
-- [ ] Generate OpenAPI from the Zod schemas and serve it at `/docs`.
+- [x] `/docs` and `/openapi.json`, built from the same Zod schemas that check requests.
+- [x] `POST /api/eval/actors`, which exists only when `EVAL_HOOKS_ENABLED=true`. Restaurants are exactly at `near`; riders stay offline until their first ping.
+- [x] Tests run on a real, temporary Postgres 18 (`tests/helpers/database.ts`), never on your own database.
 
-### Eval hook: `POST /api/eval/actors`
-- [ ] Register the route only when `EVAL_HOOKS_ENABLED=true`. It gives out tokens with no login, so turn it off after judging.
-- [ ] Insert all actors in one transaction with bulk inserts. Skip password hashing, which would make it slow.
-- [ ] Put restaurants **exactly** at `near`.
-- [ ] Leave riders offline until their first ping, so an invented position can't beat the rider under test.
-- [ ] Return exactly the response shape in the brief. Cap each count (for example, 1,000).
+## Left for later
+- Order access (its customer, restaurant, assigned rider or an admin) comes with orders in M2.
+- `requireRole` and `requireSelf` are first used by real routes in M2 and M3. Until then, tests use a small app.
 
-## Done when
-- Tests cover: no token (401), wrong role (403), another customer's order (403), malformed ID (400), extra admin signup (rejected).
-- The eval hook returns 404 when the flag is off.
+## Where to look
+- `src/modules/auth/`: schemas, tokens, service, routes.
+- `src/api/middleware/`: `auth.ts` and `errors.ts`.
+- `src/shared/`: `ApiError` and `validate`.
 
 ## Explain it back
 - What is inside a JWT, and why can't a user change their role in it?
 - What is the downside of JWTs? (You can't easily revoke one before it expires.)
+- Five requests register the same email at the same moment. Why does only one succeed, and why wouldn't "check if the email exists, then insert" be enough?
+- Why does login give the same answer, in the same time, for a wrong password and an unknown email?

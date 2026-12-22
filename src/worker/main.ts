@@ -1,6 +1,6 @@
-import { pool } from './db.js';
-import { redis } from './redis.js';
-import { onShutdown } from './shutdown.js';
+import { pool } from '../infra/postgres.js';
+import { redis } from '../infra/redis.js';
+import { onShutdown } from '../infra/shutdown.js';
 
 // Background process, separate from the API. Dispatch jobs are added here in M4.
 onShutdown(async () => {});

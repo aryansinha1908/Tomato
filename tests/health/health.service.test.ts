@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { checkHealth } from '../src/health.js';
+import { checkHealth } from '../../src/modules/health/health.service.js';
 
 const up = async () => 'ok';
 const broken = async () => {

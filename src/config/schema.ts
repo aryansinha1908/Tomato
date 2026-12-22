@@ -1,11 +1,20 @@
 import { z } from 'zod';
 
+// Neon's URL says sslmode=require. The pg library already treats that as verify-full
+// (encrypt, and check we reached the real server) but warns that this will change.
+// Saying verify-full ourselves keeps the strict check and stops the warning.
+function verifyTls(url: string): string {
+  return url.replace(/([?&]sslmode=)(prefer|require|verify-ca)(?=&|$)/, '$1verify-full');
+}
+
 // Each requirement adds the variables it needs here.
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().positive().default(3000),
-  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }),
+  DATABASE_URL: z.url({ protocol: /^postgres(ql)?$/ }).transform(verifyTls),
   REDIS_URL: z.url({ protocol: /^rediss?$/ }),
+  JWT_SECRET: z.string().min(32),
+  EVAL_HOOKS_ENABLED: z.stringbool().default(false),
 });
 
 export type Config = z.infer<typeof schema>;
