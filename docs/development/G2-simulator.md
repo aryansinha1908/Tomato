@@ -22,7 +22,7 @@ It needs `EVAL_HOOKS_ENABLED=true` on the server and the server's `WEBHOOK_SECRE
 
 ## Done when
 - [x] It passes locally against two API processes and two workers.
-- [ ] It passes on the live URL with 100 riders and 300 orders in 2 minutes, and the report is in the main README.
+- [x] It passes on the live URL with 100 riders and 300 orders in 2 minutes (2026-12-22), and the report is in the main README.
 
 ## Explain it back
 - Why test through the public API and not the database? (It also exercises auth, validation and the network, like the judges will.)

@@ -1,6 +1,6 @@
 # Tomato Live
 
-Backend for order dispatch and live rider tracking. Work in progress: everything except AI support (M7) and rate limiting is built.
+Backend for order dispatch and live rider tracking. Work in progress: only the bonus (rate limiting) is missing.
 
 - **Live:** https://tomato-backend-kohl.vercel.app/health
 - **API docs:** https://tomato-backend-kohl.vercel.app/docs
@@ -44,6 +44,35 @@ data: {"type":"location","order_id":"…","status":"PICKED_UP","rider_id":"…",
 | `rider_offline` | the rider has been silent for 60 seconds |
 
 Every event has the same fields, with the whole current state. The stream ends when the order is delivered or cancelled, and otherwise after 4.5 minutes. Connect again to continue.
+
+## Ask about an order
+
+```bash
+curl -X POST http://localhost:3000/api/support/ask -H "Authorization: Bearer <customer token>" \
+  -H "Content-Type: application/json" -d '{"question":"Why is my order late?"}'
+```
+
+```json
+{"answer":"Your order is late because the riders we asked did not answer in time. It should arrive in 12 minutes.",
+ "order_id":"…","status":"PICKED_UP","eta_seconds":714,"delay_reason":"OFFERS_IGNORED","source":"ai"}
+```
+
+Code works out the facts, Gemini only words them, and code checks the wording before it is sent. Without a `GEMINI_API_KEY`, or when Gemini is busy, a template gives the same facts.
+
+## Simulator results
+
+100 riders and 300 orders in 2 minutes, against the live site on Vercel's free plan (2026-12-22):
+
+```
+Delivered               300 of 300 in 189 s
+Double assignments      0
+Riders over capacity    0
+Duplicate orders        0
+Late accepts refused    17 of 17
+READY to first offer    median 656 ms, p95 1134 ms (riders ask once a second)
+Tracking streams        30 of 30 complete and in order, delivery shown after median 128 ms
+Unexpected answers      none (22,000 requests)
+```
 
 ## Check it
 

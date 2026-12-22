@@ -17,6 +17,10 @@ const schema = z.object({
   WEBHOOK_SECRET: z.string().min(16),
   // How long a rider has to accept an offer. Tests make it shorter.
   OFFER_TTL_MS: z.coerce.number().int().min(100).default(30_000),
+  // Without a key, customer questions are answered from templates.
+  GEMINI_API_KEY: z.string().transform((s) => s.trim() || undefined).optional(),
+  // Tried in this order. The free tier is often too busy for one of them.
+  GEMINI_MODELS: z.string().default('gemini-3.8-flash,gemini-3.5-flash-lite').transform((s) => s.split(',').map((m) => m.trim())),
   EVAL_HOOKS_ENABLED: z.stringbool().default(false),
 });
 

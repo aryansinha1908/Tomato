@@ -12,8 +12,9 @@ export type Trip = {
 // Rough on purpose: a straight line, made 30% longer for real roads, at a steady 25 km/h.
 const ROAD_FACTOR = 1.3;
 const METRES_PER_S = 25_000 / 3600;
-const FIND_RIDER_S = 5 * 60; // to find a rider, and for them to reach the restaurant
-const HANDOVER_S = 2 * 60; // parking, stairs, finding the door
+export const FIND_RIDER_S = 2 * 60;
+export const REACH_RESTAURANT_S = 3 * 60; // a guess, until we know who the rider is and where
+export const HANDOVER_S = 2 * 60; // parking, stairs, finding the door
 const ALMOST_READY_S = 60; // the kitchen is late: assume one more minute, for as long as it takes
 
 export function metresBetween(a: Point, b: Point): number {
@@ -24,7 +25,7 @@ export function metresBetween(a: Point, b: Point): number {
   return 2 * 6_371_000 * Math.asin(Math.sqrt(h));
 }
 
-const rideS = (from: Point, to: Point) => (metresBetween(from, to) * ROAD_FACTOR) / METRES_PER_S;
+export const rideS = (from: Point, to: Point) => (metresBetween(from, to) * ROAD_FACTOR) / METRES_PER_S;
 
 function cookingS(trip: Trip, now: number): number {
   if (trip.status === 'READY') return 0;
@@ -40,6 +41,6 @@ function cookingS(trip: Trip, now: number): number {
 export function secondsLeft(trip: Trip, rider: Point | null, now = Date.now()): number | null {
   if (trip.status === 'DELIVERED' || trip.status === 'CANCELLED') return null;
   if (trip.status === 'PICKED_UP') return rideS(rider ?? trip.pickup, trip.drop) + HANDOVER_S;
-  const toPickup = rider ? rideS(rider, trip.pickup) : FIND_RIDER_S;
+  const toPickup = rider ? rideS(rider, trip.pickup) : FIND_RIDER_S + REACH_RESTAURANT_S;
   return cookingS(trip, now) + toPickup + rideS(trip.pickup, trip.drop) + HANDOVER_S;
 }

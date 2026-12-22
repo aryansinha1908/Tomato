@@ -14,7 +14,7 @@ it('serves the docs page and the spec', async () => {
     '/api/orders', '/api/orders/{id}', '/api/orders/{id}/status', '/api/orders/{id}/track', '/api/payments/webhook',
     '/api/restaurants', '/api/restaurants/{id}/menu',
     '/api/riders/{id}/location', '/api/riders', '/api/riders/{id}/offers',
-    '/api/riders/{id}/offers/{offerId}/accept', '/api/eval/actors',
+    '/api/riders/{id}/offers/{offerId}/accept', '/api/support/ask', '/api/ops/late-orders', '/api/eval/actors',
   ]);
   const login = body.paths['/api/auth/login'].post.requestBody.content['application/json'].schema;
   expect(login.required).toEqual(['email', 'password']);

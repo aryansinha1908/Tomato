@@ -51,7 +51,7 @@ Redis can be out of date and a job can run twice. Neither can give an order two 
 - [`reference/schema.sql`](reference/schema.sql): the database schema.
 - [`reference/dispatch.js`](reference/dispatch.js): the dispatch core. Read it alongside M4.
 
-Tested together on Postgres 16, Redis 7 and BullMQ 6, with a 300 ms offer window, 100 riders of capacity 2, 300 orders at once, every job queued three times, and duplicate accepts around the deadline: 300 delivered, 0 double assignments, 0 leaked slots. Our own version is tested the same way, see [G1](G1-race-tests.md). Built so far: everything except M7 and the bonus. G2 still has to pass on the live site.
+Tested together on Postgres 16, Redis 7 and BullMQ 6, with a 300 ms offer window, 100 riders of capacity 2, 300 orders at once, every job queued three times, and duplicate accepts around the deadline: 300 delivered, 0 double assignments, 0 leaked slots. Our own version is tested the same way, see [G1](G1-race-tests.md). Everything is built except the bonus. G2 passed on the live site on 2026-12-22.
 
 ## Decisions
 

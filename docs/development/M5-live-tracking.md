@@ -51,7 +51,7 @@ The order message is empty: it only says "look". What the customer sees comes fr
 - [x] A test client sees snapshot → assigned → location → picked up → delivered, in order.
 - [x] The ETA falls as the rider approaches.
 - [x] Two API processes work: ping one, stream from the other (`tests/tracking/processes.test.ts`).
-- [ ] The same on the live site, with events arriving one by one.
+- [x] The same on the live site: each event arrives by itself, 0.2 to 0.7 seconds after the request that caused it.
 
 ## Explain it back
 - Why is the Redis message empty? (Redis suggests, Postgres decides.)

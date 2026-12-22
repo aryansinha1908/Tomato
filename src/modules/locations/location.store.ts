@@ -43,12 +43,20 @@ export async function nearby(lat: number, lng: number, km: number): Promise<Near
     .map(([id, distance]) => ({ id, distance: Math.round(Number(distance) * 1000) }));
 }
 
-/** Where this rider was at their last ping, or null if that is too long ago. */
-export async function lastPosition(riderId: string): Promise<Position | null> {
-  const [found, seen] = await Promise.all([redis.geopos(GEO, riderId), redis.zscore(SEEN, riderId)]);
-  const at = found[0];
-  return at && seen ? { lat: Number(at[1]), lng: Number(at[0]), at: Number(seen) } : null;
+/** When each rider last pinged, and where. The position is null if that was too long ago. */
+export async function whereabouts(riderIds: string[]): Promise<Map<string, { at: number; position: Position | null }>> {
+  if (!riderIds.length) return new Map();
+  const [places, seen] = await Promise.all([redis.geopos(GEO, ...riderIds), redis.zmscore(SEEN, ...riderIds)]);
+  return new Map(
+    riderIds.flatMap((id, i) => {
+      if (!seen[i]) return [];
+      const [at, place] = [Number(seen[i]), places[i]];
+      return [[id, { at, position: place ? { lat: Number(place[1]), lng: Number(place[0]), at } : null }]];
+    }),
+  );
 }
+
+export const lastPosition = async (riderId: string) => (await whereabouts([riderId])).get(riderId)?.position ?? null;
 
 /** The riders heard from most recently, newest first, including those now offline. */
 export async function recentlySeen(limit: number): Promise<{ id: string; seenAt: number }[]> {

@@ -37,9 +37,10 @@ Develop against a local Redis if you can. Check usage before judging.
 - [x] Add `REDIS_URL`, `JWT_SECRET`, `WEBHOOK_SECRET=whsec_aiopen_r2_test` and `EVAL_HOOKS_ENABLED=true` to it, for Production.
 - [x] Run `npm run migrate` against the database it uses before deploying code that needs new tables.
 - [x] Push to `main`. That deploys to production and starts the worker.
-- [ ] Cap Neon's autoscaling at the smallest size, 0.25. Neon was added through Vercel, so its settings are there: **Storage** → the database → **Settings** → **Change Configuration**.
+- [x] Neon's autoscaling can't be changed on the free plan. It normally stays at the smallest size (0.25), so just watch the hours under **Storage** → the database → **Usage**.
+- [x] Add `GEMINI_API_KEY`, for Production.
 - [x] The production URL answers without a Vercel login.
-- [ ] Check streaming with `curl -N`. Events must arrive one by one.
+- [x] Check streaming. Events must arrive one by one.
 - [ ] Update the CLI (`npm i -g vercel@latest`), then stop and start the worker with `vercel daemons scale worker sin1=0` and `sin1=1`.
 - [ ] After judging, turn the eval hooks off and change the webhook secret.
 

@@ -5,6 +5,7 @@ import { actors, actorsBody } from '../modules/eval/eval.schema.js';
 import { locationBody, riderStatus } from '../modules/locations/location.schema.js';
 import { createOrderBody, orderStatus, orderView, statusBody } from '../modules/orders/order.schema.js';
 import { paymentSucceeded, webhookReply } from '../modules/payments/payment.schema.js';
+import { askBody, lateOrder, supportAnswer } from '../modules/support/support.schema.js';
 import { trackEvent } from '../modules/tracking/tracking.schema.js';
 import { menuItem, menuItemBody, restaurant } from '../modules/restaurants/restaurant.schema.js';
 
@@ -322,6 +323,35 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             404: error('You have no offer with this id'),
             409: error('OFFER_EXPIRED: too late. OFFER_CANCELLED: the order was cancelled'),
           },
+        },
+      },
+      '/api/support/ask': {
+        post: {
+          tags: ['Support'],
+          summary: 'Ask about your order (customers)',
+          description: [
+            'For questions such as "Where is my order?" and "Why is it late?". Code works out the facts, and AI',
+            'only words them. If the AI is unavailable or says something the facts don\'t support, you get the same',
+            'facts from a template, and `source` says so.',
+          ].join('\n'),
+          security: auth,
+          requestBody: body(askBody, { question: 'Why is my order late?' }),
+          responses: {
+            200: reply('The answer', supportAnswer),
+            400: error('Input not valid'),
+            401: error('Not logged in'),
+            403: error('Not a customer'),
+            404: error('You have no order with this id'),
+          },
+        },
+      },
+      '/api/ops/late-orders': {
+        get: {
+          tags: ['Support'],
+          summary: 'Late orders and why (admins)',
+          description: 'Orders that are or will be late, and those that arrived late in the last 24 hours.',
+          security: auth,
+          responses: { 200: reply('The latest first', z.object({ orders: z.array(lateOrder) })), 403: error('Not an admin') },
         },
       },
       ...(evalHooks && {

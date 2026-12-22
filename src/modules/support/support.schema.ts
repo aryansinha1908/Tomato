@@ -1,0 +1,36 @@
+import { z } from 'zod';
+import { id, isObject } from '../../shared/validation.js';
+import { orderStatus } from '../orders/order.schema.js';
+import { DELAY_REASONS } from './delay.js';
+
+export const askBody = z.object({
+  question: z.string().trim().min(1).max(500),
+  order_id: id.optional().meta({ description: 'Leave it out to ask about your current order' }),
+});
+export type AskInput = z.output<typeof askBody>;
+
+/** Accepts the common spellings, as for orders. */
+export const normalizeAskBody = (body: unknown): unknown =>
+  isObject(body)
+    ? { question: body.question ?? body.message ?? body.query ?? body.text, order_id: body.order_id ?? body.orderId ?? undefined }
+    : body;
+
+const delayReason = z.enum(DELAY_REASONS);
+export const supportAnswer = z.object({
+  answer: z.string(),
+  order_id: id.nullable(),
+  status: orderStatus.nullable().meta({ description: 'From the database, never from the AI' }),
+  eta_seconds: z.number().int().nullable(),
+  delay_reason: delayReason.nullable(),
+  source: z.enum(['ai', 'template']).meta({ description: 'Who worded the answer. The facts are the same' }),
+});
+export type SupportAnswer = z.infer<typeof supportAnswer>;
+
+export const lateOrder = z.object({
+  order_id: id,
+  status: orderStatus,
+  late_seconds: z.number().int(),
+  delay_reason: delayReason,
+  explanation: z.string(),
+  promised_at: z.iso.datetime(),
+});
