@@ -1,13 +1,15 @@
 import type { Facts } from './facts.js';
 
 /** The answer without AI. Also what we fall back to when the AI fails or says something untrue. */
-export function templateAnswer(f: Facts): string {
+export function templateAnswer(f: Facts, { sayWhich = false } = {}): string {
   const parts = [f.situation];
-  if (f.arrives_in) parts.push(`It should arrive in about ${f.arrives_in}.`);
+  // We chose the order, and the customer may have meant another one. So say which one this is about.
+  if (sayWhich) parts.unshift(`About your order from ${f.restaurant} (${f.items}), ${f.timeline[0]}:`);
+  if (f.food_arrives_in) parts.push(`It should arrive in about ${f.food_arrives_in}.`);
   if (f.late_by) {
     parts.push(f.status === 'DELIVERED' ? `It arrived ${f.late_by} later than promised.` : `That is ${f.late_by} later than promised.`);
     parts.push(f.why_late!);
-  } else if (f.arrives_in || f.status === 'DELIVERED') {
+  } else if (f.food_arrives_in || f.status === 'DELIVERED') {
     parts.push('That is within the time we promised.');
   }
   return parts.join(' ');
@@ -55,6 +57,8 @@ const SPELLED_TIME = /\b(one|two|three|four|five|six|seven|eight|nine|ten|eleven
 export function findUntruth(answer: string, facts: Facts): string | null {
   if (!answer || answer.length > 700) return 'empty or too long';
   if (/[^\P{L}\p{Script=Latin}]/u.test(answer)) return 'not in English, so it cannot be checked';
+
+  if (/[_`{}]|\btools?\b/i.test(answer)) return 'mentions how we work inside';
 
   const text = answer.toLowerCase().replaceAll('’', "'");
   const known = new Set(JSON.stringify(facts).match(/\d+/g));

@@ -15,7 +15,7 @@ question
 facts.ts     our code loads the order and works out the ETA, how late it is and why
    |
    v
-gemini.ts    the AI words an answer: Flash first, Flash-Lite if that is busy
+gemini.ts    the AI words an answer. If one model is busy, the next one tries
    |
    v
 answer.ts    our code checks the answer against the facts
@@ -35,9 +35,9 @@ answer + status + delay_reason (these two always come from the database)
 
 ### Gemini (`src/modules/support/gemini.ts`)
 - [x] Plain `fetch` to Google's Interactions API. The official package is 14 MB, for one call.
-- [x] Two models, in the order given by `GEMINI_MODELS`. On 2026-12-22 the free tier answered "high demand" for `gemini-3.8-flash` almost every time, while `gemini-3.5-flash-lite` worked.
+- [x] Two models, in the order given by `GEMINI_MODELS`. Both are Flash-Lite models. `gemini-3.8-flash` is better, but the free tier allows only 20 requests a day (checked 2026-12-22). The other limits are at https://aistudio.google.com/rate-limit.
 - [x] `store: false`, so Google keeps no copy of the conversation. On the free tier it may still use what we send to improve its products. So we send no names, addresses, positions or ids of people, and remove emails and phone numbers from the question.
-- [x] Limits: 5 seconds per request, 4 rounds of tool calls, 10 seconds in total.
+- [x] Limits: 3.5 seconds per request, 4 rounds of tool calls, 8 seconds in total.
 
 ### `POST /api/support/ask`
 - [x] Input: `{ question, order_id? }`, from a customer. Without `order_id` it uses the newest order that is still going on.
@@ -49,14 +49,17 @@ answer + status + delay_reason (these two always come from the database)
 ### Checking the answer (`src/modules/support/answer.ts`)
 - [x] Every number in the answer must be in the facts.
 - [x] Claims such as "delivered", "on its way", "ready", "late" or "refund" must be true for this order. "Will be delivered" and "not ready" are fine.
-- [x] When unsure, use the template. It is always right, only less friendly.
+- [x] It must not mention tools or field names.
+- [x] After looking up several orders, the AI isn't trusted: we can't tell which one it means.
+- [x] When unsure, use the template. It is always right, only less friendly. If the customer didn't name an order, it says which one it is about.
 
 ## Done when
 - [x] A fake model that lies about the status never gets through (`tests/support/ask.test.ts`).
 - [x] Asking about another customer's order reveals nothing.
 - [x] With no API key, both questions still get a correct answer.
-- [x] The real Gemini answers 9 of 10 test questions in 2 to 4 seconds, and the check rejects none of its good answers.
-- [ ] It works on the live site.
+- [x] The real Gemini answers most questions in 1 to 3 seconds. On the free tier it sometimes hangs. Then the next model tries, and after at most 8 seconds the customer gets the template.
+- [x] It works on the live site: at every stage of an order, the answer had the right status (2026-12-22).
+- [ ] The same after switching to the Flash-Lite models.
 
 ## Explain it back
 - How do you stop the AI inventing a status? (Two ways: `status` never comes from it, and its text is checked.)

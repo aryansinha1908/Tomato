@@ -3,8 +3,8 @@ import { findUntruth, templateAnswer } from '../../src/modules/support/answer.js
 import type { Facts } from '../../src/modules/support/facts.js';
 
 const base: Facts = {
-  status: 'PICKED_UP', situation: 'The rider has picked up the food and is on the way to the customer.', has_rider: true,
-  arrives_in: '12 minutes', late_by: null, why_late: null, refund_due: false, restaurant: 'Udupi', items: '2 × Dosa',
+  status: 'PICKED_UP', situation: 'The rider has picked up the food and is on the way to you.', has_rider: true,
+  food_arrives_in: '12 minutes', late_by: null, why_late: null, refund_due: false, restaurant: 'Udupi', items: '2 × Dosa',
   timeline: ['placed 41 minutes ago', 'picked up 8 minutes ago'],
 };
 const order = (over: Partial<Facts>): Facts => ({ ...base, ...over });
@@ -12,8 +12,8 @@ const cooking = order({ status: 'ACCEPTED', has_rider: false, situation: 'The re
 const waiting = order({ status: 'READY', has_rider: false, situation: 'The food is ready and we are looking for a rider.' });
 const coming = order({ status: 'READY', situation: 'The food is ready and a rider is on the way to the restaurant.' });
 const late = order({ late_by: '9 minutes', why_late: 'The riders we asked did not answer in time.' });
-const delivered = order({ status: 'DELIVERED', arrives_in: null, situation: 'The order was delivered.' });
-const cancelled = order({ status: 'CANCELLED', arrives_in: null, situation: 'The order was cancelled.' });
+const delivered = order({ status: 'DELIVERED', food_arrives_in: null, situation: 'The order was delivered.' });
+const cancelled = order({ status: 'CANCELLED', food_arrives_in: null, situation: 'The order was cancelled.' });
 const refund = order({ ...cancelled, refund_due: true, situation: 'The order was cancelled. It was already paid, so a refund is due.' });
 
 describe('true answers pass', () => {
@@ -47,6 +47,8 @@ describe('untrue answers are caught', () => {
     [base, "You'll get a refund for this."],
     [base, 'Here is a voucher for your trouble.'],
     [base, 'Your order will be cancelled.'],
+    [base, 'To check on that order, please use the `list_my_orders` tool.'],
+    [base, 'Your order is PICKED_UP.'],
     [late, 'It should be on time.'],
     [cooking, 'Your rider is on the way!'],
     [cooking, 'Your food is ready.'],
@@ -63,6 +65,9 @@ describe('untrue answers are caught', () => {
 
 it('the template always passes the same check', () => {
   for (const facts of [base, late, cooking, waiting, coming, delivered, cancelled, refund, order({ ...delivered, late_by: '9 minutes', why_late: 'The rider needed longer than planned.' })]) {
-    expect(findUntruth(templateAnswer(facts), facts), templateAnswer(facts)).toBeNull();
+    for (const sayWhich of [false, true]) {
+      const answer = templateAnswer(facts, { sayWhich });
+      expect(findUntruth(answer, facts), answer).toBeNull();
+    }
   }
 });

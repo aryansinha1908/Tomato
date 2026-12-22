@@ -1,7 +1,7 @@
 import { pool } from '../../infra/postgres.js';
 import { ONLINE_MS, whereabouts } from '../locations/location.store.js';
 import { secondsLeft } from '../orders/eta.js';
-import { loadItems, type OrderRow } from '../orders/order.queries.js';
+import { type ItemRow, loadItems, type OrderRow } from '../orders/order.queries.js';
 import type { OrderStatus } from '../orders/order.schema.js';
 import { classifyDelay, type DelayReason } from './delay.js';
 
@@ -12,7 +12,7 @@ export type Facts = {
   status: OrderStatus;
   situation: string;
   has_rider: boolean;
-  arrives_in: string | null;
+  food_arrives_in: string | null;
   late_by: string | null; // null: not late
   why_late: string | null;
   refund_due: boolean;
@@ -45,6 +45,11 @@ const why: Record<DelayReason, string | null> = {
   RIDER_OFFLINE: 'We lost contact with the rider.',
 };
 
+function listItems(items: ItemRow[]): string {
+  const shown = items.slice(0, 3).map((i) => `${i.qty} × ${i.name}`).join(', ');
+  return items.length > 3 ? `${shown} and ${items.length - 3} more` : shown;
+}
+
 type Row = OrderRow & {
   lat: number;
   lng: number;
@@ -66,7 +71,7 @@ function situation(o: Row, silentS: number): string {
       return `The food is ready and we are looking for a rider.${asked}`;
     }
     case 'PICKED_UP':
-      return `The rider has picked up the food and is on the way to the customer.${lost(silentS)}`;
+      return `The rider has picked up the food and is on the way to you.${lost(silentS)}`;
     case 'DELIVERED':
       return 'The order was delivered.';
     case 'CANCELLED':
@@ -120,12 +125,12 @@ async function load(where: string, params: unknown[]): Promise<KnownOrder[]> {
         status: o.status,
         situation: situation(o, silentS),
         has_rider: o.rider_id !== null,
-        arrives_in: left === null || o.status === 'PLACED' ? null : duration(left),
+        food_arrives_in: left === null || o.status === 'PLACED' ? null : duration(left),
         late_by: reason === 'NOT_LATE' ? null : duration(lateS),
         why_late: why[reason],
         refund_due: o.status === 'CANCELLED' && o.paid_at !== null,
         restaurant: o.restaurant,
-        items: items.get(o.id)!.map((i) => `${i.qty} × ${i.name}`).join(', '),
+        items: listItems(items.get(o.id)!),
         timeline: [
           ...ago('placed', o.placed_at),
           ...ago('accepted', o.accepted_at),

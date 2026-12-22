@@ -19,8 +19,9 @@ const schema = z.object({
   OFFER_TTL_MS: z.coerce.number().int().min(100).default(30_000),
   // Without a key, customer questions are answered from templates.
   GEMINI_API_KEY: z.string().transform((s) => s.trim() || undefined).optional(),
-  // Tried in this order. The free tier is often too busy for one of them.
-  GEMINI_MODELS: z.string().default('gemini-3.8-flash,gemini-3.5-flash-lite').transform((s) => s.split(',').map((m) => m.trim())),
+  // Tried in this order: the free tier is often too busy. Its bigger model, gemini-3.8-flash, allows
+  // only 20 requests a day.
+  GEMINI_MODELS: z.string().default('gemini-3.5-flash-lite,gemini-3.1-flash-lite').transform((s) => s.split(',').map((m) => m.trim())),
   EVAL_HOOKS_ENABLED: z.stringbool().default(false),
 });
 

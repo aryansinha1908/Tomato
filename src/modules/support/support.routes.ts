@@ -14,7 +14,7 @@ const configured = config.GEMINI_API_KEY
   ? gemini({ apiKey: config.GEMINI_API_KEY, models: config.GEMINI_MODELS })
   : null;
 
-export function supportRoutes({ askModel = configured, timeoutMs = 10_000 }: SupportOptions = {}) {
+export function supportRoutes({ askModel = configured, timeoutMs = 8_000 }: SupportOptions = {}) {
   const router = Router();
 
   router.post('/api/support/ask', requireAuth, requireRole('customer'), limitQuestions, async (req, res) => {

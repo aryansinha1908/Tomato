@@ -18,7 +18,7 @@ type Step =
   | { type: 'thought' };
 
 const MAX_TURNS = 4;
-const TURN_MS = 5_000;
+const TURN_MS = 3_500; // good answers take 1 to 3 seconds. After that, the next model is the better bet
 
 export function gemini({ apiKey, models, url = 'https://generativelanguage.googleapis.com' }: {
   apiKey: string;
