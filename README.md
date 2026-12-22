@@ -1,6 +1,6 @@
 # Tomato Live
 
-Backend for order dispatch and live rider tracking. Work in progress: only the bonus (rate limiting) is missing.
+Backend for order dispatch and live rider tracking.
 
 - **Live:** https://tomato-backend-kohl.vercel.app/health
 - **API docs:** https://tomato-backend-kohl.vercel.app/docs
@@ -58,6 +58,10 @@ curl -X POST http://localhost:3000/api/support/ask -H "Authorization: Bearer <cu
 ```
 
 Code works out the facts, Gemini only words them, and code checks the wording before it is sent. Without a `GEMINI_API_KEY`, or when Gemini is busy, a template gives the same facts.
+
+## Rate limits
+
+Too many requests get a 429 with a `Retry-After` header. Each customer can ask support 10 questions in a burst, then 10 a minute. Logins allow 30 tries a minute per account and address. Everything else has a limit far above normal use (300 requests a second per user), and the payment webhook has none. How it works: [rate limiting](docs/development/bonus-rate-limiting.md).
 
 ## Simulator results
 

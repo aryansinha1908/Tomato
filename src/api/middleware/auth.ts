@@ -3,6 +3,7 @@ import type { Role } from '../../modules/auth/auth.schema.js';
 import { verifyToken, type AuthUser } from '../../modules/auth/token.js';
 import { ApiError } from '../../shared/errors.js';
 import { idParams, validate } from '../../shared/validation.js';
+import { limitUser } from './rate-limit.js';
 
 declare module 'express-serve-static-core' {
   interface Request {
@@ -10,13 +11,14 @@ declare module 'express-serve-static-core' {
   }
 }
 
-/** 401 unless the request has a valid token. Use it before the two below. */
-export const requireAuth: RequestHandler = (req, _res, next) => {
+/** 401 unless the request has a valid token, 429 if the user sends far too many. Use it before the two below. */
+export const requireAuth: RequestHandler = (req, res, next) => {
   const [scheme, token] = (req.get('authorization') ?? '').split(' ');
   if (scheme?.toLowerCase() !== 'bearer' || !token) {
     throw new ApiError(401, 'UNAUTHENTICATED', 'Send a token: "Authorization: Bearer <token>"');
   }
   req.user = verifyToken(token);
+  limitUser(req.user.id, res);
   next();
 };
 

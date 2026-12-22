@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { currentUser, requireAuth, requireRole } from '../../api/middleware/auth.js';
+import { limitQuestions } from '../../api/middleware/rate-limit.js';
 import { config } from '../../config/index.js';
 import { validate } from '../../shared/validation.js';
 import { lateOrders } from './facts.js';
@@ -16,7 +17,7 @@ const configured = config.GEMINI_API_KEY
 export function supportRoutes({ askModel = configured, timeoutMs = 10_000 }: SupportOptions = {}) {
   const router = Router();
 
-  router.post('/api/support/ask', requireAuth, requireRole('customer'), async (req, res) => {
+  router.post('/api/support/ask', requireAuth, requireRole('customer'), limitQuestions, async (req, res) => {
     const input = validate(askBody, normalizeAskBody(req.body));
     res.json(await answerQuestion(currentUser(req).id, input, askModel, timeoutMs));
   });

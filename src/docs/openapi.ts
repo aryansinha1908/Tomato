@@ -31,6 +31,10 @@ const errorBody = z.object({
   }),
 });
 const error = (description: string) => reply(description, errorBody);
+const tooMany = {
+  ...error('RATE_LIMITED: too many requests. Wait as long as Retry-After says'),
+  headers: { 'Retry-After': { description: 'Seconds to wait', schema: { type: 'integer' } } },
+};
 const health = z.object({ status: z.string(), postgres: z.string(), redis: z.string() });
 const auth = [{ bearer: [] }];
 const idParam = { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } };
@@ -52,7 +56,9 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
     info: {
       title: 'Tomato Live',
       version: '0.1.0',
-      description: 'Order dispatch and live rider tracking. Every error uses the same format.',
+      description:
+        'Order dispatch and live rider tracking. Every error uses the same format. Any request with a login ' +
+        'can get a 429 with Retry-After, but only far above normal use.',
     },
     components: {
       securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },
@@ -74,6 +80,7 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             201: reply('Account created', session),
             400: error('Input not valid'),
             409: error('Email already used'),
+            429: tooMany,
           },
         },
       },
@@ -86,6 +93,7 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             200: reply('Logged in', session),
             400: error('Input not valid'),
             401: error('Wrong email or password'),
+            429: tooMany,
           },
         },
       },
@@ -342,6 +350,7 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
             401: error('Not logged in'),
             403: error('Not a customer'),
             404: error('You have no order with this id'),
+            429: tooMany,
           },
         },
       },

@@ -17,6 +17,7 @@ type AppOptions = { evalHooks: boolean; tracking?: TrackingOptions; support?: Su
 export function createApp({ evalHooks, tracking, support }: AppOptions) {
   const app = express();
   app.disable('x-powered-by');
+  app.set('trust proxy', 1); // req.ip: Vercel's proxy writes the caller's address into X-Forwarded-For
   app.use(paymentRoutes); // before express.json(): it needs the exact bytes that were signed
   app.use(express.json());
 
