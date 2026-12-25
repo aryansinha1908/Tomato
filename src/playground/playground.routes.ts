@@ -16,6 +16,6 @@ for (const [path, file] of Object.entries(files)) {
   playgroundRoutes.get(path, (_req, res) => {
     // Only our own files may run or load here, whatever text ends up on the page.
     res.set('Content-Security-Policy', "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'");
-    res.sendFile(file);
+    res.sendFile(file, { dotfiles: 'allow' }); // else a project inside a folder such as .worktrees gets a 404
   });
 }

@@ -1,26 +1,33 @@
 import { createHash } from 'node:crypto';
+import { waitUntil } from '@vercel/functions';
 import type pg from 'pg';
 import { pool, tx } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
 import type { AuthUser } from '../auth/token.js';
-import { secondsLeft } from './eta.js';
+import { lastPosition, ONLINE_MS } from '../locations/location.store.js';
+import { reportProblem } from '../ops/problems.js';
+import { metresBetween, secondsLeft } from './eta.js';
 import { emitOrderChange } from './order.events.js';
 import {
   addEvent,
   type Db,
   type ItemRow,
-  loadItems,
   lockOrder,
   type OrderRow,
   releaseSlot,
-  toView,
+  viewOrder,
+  viewOrders,
 } from './order.queries.js';
-import type { CreateOrderInput, OrderStatus } from './order.schema.js';
+import type { CreateOrderInput, ListQuery, OrderStatus } from './order.schema.js';
 import { decide, isParty } from './transitions.js';
 
 const notFound = () => new ApiError(404, 'ORDER_NOT_FOUND', 'Order not found');
 
-// Used in test mode when the body has no items: test restaurants have no menu.
+/** Farther than this, the food is cold. Often it means that latitude and longitude are swapped. */
+export const MAX_DELIVERY_KM = 25;
+const MAX_TEST_KM = 200; // simulated cities can be large, but not that large
+
+// Used in test mode when the body has no items and the restaurant has no menu.
 const TEST_ITEM = { name: 'Test item', price: 100, qty: 1 };
 
 // ---------- creating an order ----------
@@ -49,7 +56,7 @@ async function findByKey(db: Db, customerId: string, key: string) {
 }
 
 /** The key was used before: same body means a retry, a different body is a client bug. */
-async function replay(db: Db, order: OrderRow, hash: string) {
+async function replay(db: Db, order: OrderRow, hash: string, customer: AuthUser) {
   if (order.request_hash !== hash) {
     throw new ApiError(
       409,
@@ -57,16 +64,22 @@ async function replay(db: Db, order: OrderRow, hash: string) {
       'This Idempotency-Key was already used for a different order. Use a new key for a new order',
     );
   }
-  const items = await loadItems(db, [order.id]);
-  return { order: toView(order, items.get(order.id)!), replayed: true };
+  return { order: await viewOrder(db, order, customer), replayed: true };
 }
 
-/** Prices come from the menu, never from the client. */
-async function priceLines(
-  db: Db,
-  restaurantId: string,
-  items: NonNullable<CreateOrderInput['items']>,
-): Promise<ItemRow[]> {
+/**
+ * Prices come from the menu. The one exception: test restaurants have no menu, so in test mode an order
+ * may bring its own names and prices there. Where there is a menu, that is refused.
+ */
+async function priceLines(db: Db, restaurantId: string, items: CreateOrderInput['items']): Promise<ItemRow[]> {
+  if (!items || items.some((i) => !i.menu_item_id)) {
+    // Only reachable in test mode: the schema rejects these otherwise.
+    const { rowCount } = await db.query('SELECT 1 FROM menu_items WHERE restaurant_id = $1 LIMIT 1', [restaurantId]);
+    if (rowCount) {
+      throw new ApiError(422, 'MENU_ITEM_REQUIRED', 'This restaurant has a menu, so order by menu_item_id. See GET /api/restaurants/:id/menu');
+    }
+    items ??= [TEST_ITEM];
+  }
   const ids = [...new Set(items.flatMap((i) => (i.menu_item_id ? [i.menu_item_id] : [])))];
   const menu = new Map<string, { name: string; price: number }>();
   if (ids.length) {
@@ -89,7 +102,6 @@ async function priceLines(
 
   return items.map((item) => {
     if (!item.menu_item_id) {
-      // Only reachable in test mode: the schema rejects these otherwise.
       return { menu_item_id: null, name: item.name!, unit_price: item.price!, qty: item.qty };
     }
     const found = menu.get(item.menu_item_id)!;
@@ -102,34 +114,43 @@ async function priceLines(
  * The unique (customer_id, idempotency_key) constraint is what stops duplicates:
  * the first SELECT is only a shortcut for retries that arrive later.
  */
-export async function createOrder(customerId: string, key: string, input: CreateOrderInput) {
+export async function createOrder(customer: AuthUser, key: string, input: CreateOrderInput, testMode = false) {
+  const customerId = customer.id;
   const hash = requestHash(input);
   return tx(async (db) => {
     const existing = await findByKey(db, customerId, key);
-    if (existing) return replay(db, existing, hash);
+    if (existing) return replay(db, existing, hash, customer);
 
-    const { rows } = await db.query<{ lat: number; lng: number }>(
-      'SELECT lat, lng FROM restaurants WHERE id = $1',
-      [input.restaurant_id],
+    const { rows } = await db.query<{ lat: number; lng: number; accepting_orders: boolean }>(
+      `SELECT r.lat, r.lng, r.accepting_orders FROM restaurants r JOIN users u ON u.id = r.id
+        WHERE r.id = $1 AND u.status = 'active' AND (NOT u.is_test OR $2)`,
+      [input.restaurant_id, testMode],
     );
     const shop = rows[0];
-    if (!shop) throw new ApiError(422, 'UNKNOWN_RESTAURANT', 'No restaurant has this id');
+    if (!shop) throw new ApiError(422, 'UNKNOWN_RESTAURANT', 'No restaurant with this id takes orders');
+    if (!shop.accepting_orders) throw new ApiError(422, 'RESTAURANT_CLOSED', 'This restaurant takes no orders at the moment');
 
-    const lines = await priceLines(db, input.restaurant_id, input.items ?? [TEST_ITEM]);
+    const drop = input.drop ?? { lat: shop.lat, lng: shop.lng }; // no drop only happens in test mode
+    const maxKm = testMode ? MAX_TEST_KM : MAX_DELIVERY_KM;
+    if (metresBetween(shop, drop) > maxKm * 1000) {
+      throw new ApiError(422, 'TOO_FAR', `The drop is more than ${maxKm} km from the restaurant. Check that lat and lng aren't swapped`);
+    }
+    const lines = await priceLines(db, input.restaurant_id, input.items);
     const total = lines.reduce((sum, l) => sum + l.unit_price * l.qty, 0);
-    const drop = input.drop ?? shop; // no drop only happens in test mode
+    // It would wait forever for a payment of 0.
+    if (total === 0) throw new ApiError(422, 'NOTHING_TO_PAY', 'Add something that costs money');
 
     // If another request with this key is mid-insert, this waits for it to finish.
     // If it committed, we insert nothing and return its order instead.
     const inserted = await db.query<OrderRow>(
-      `INSERT INTO orders (customer_id, restaurant_id, total, drop_lat, drop_lng, idempotency_key, request_hash)
-       VALUES ($1, $2, $3, $4, $5, $6, $7)
+      `INSERT INTO orders (customer_id, restaurant_id, total, drop_lat, drop_lng, idempotency_key, request_hash, notes)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
        ON CONFLICT (customer_id, idempotency_key) DO NOTHING
        RETURNING *`,
-      [customerId, input.restaurant_id, total, drop.lat, drop.lng, key, hash],
+      [customerId, input.restaurant_id, total, drop.lat, drop.lng, key, hash, input.notes || null],
     );
     const order = inserted.rows[0];
-    if (!order) return replay(db, (await findByKey(db, customerId, key))!, hash);
+    if (!order) return replay(db, (await findByKey(db, customerId, key))!, hash, customer);
 
     await db.query(
       `INSERT INTO order_items (order_id, line_no, menu_item_id, name, unit_price, qty)
@@ -145,7 +166,7 @@ export async function createOrder(customerId: string, key: string, input: Create
       ],
     );
     await addEvent(db, order.id, 'ORDER_PLACED', { total }, customerId);
-    return { order: toView(order, lines), replayed: false };
+    return { order: await viewOrder(db, order, customer), replayed: false };
   });
 }
 
@@ -167,32 +188,40 @@ export async function getOrder(user: AuthUser, id: string) {
   if (!isParty(order, user) && !(user.role === 'rider' && (await riderHasOffer(user.id, id)))) {
     throw new ApiError(403, 'FORBIDDEN', 'This is not your order');
   }
-  const items = await loadItems(pool, [id]);
-  return toView(order, items.get(id)!);
+  return viewOrder(pool, order, user);
 }
 
 // Each role sees its own orders. The column names come from this fixed list, never from input.
 const ownerColumn = { customer: 'customer_id', restaurant: 'restaurant_id', rider: 'rider_id' } as const;
 
-/** The 50 most recent orders this user can see, newest first. */
-export async function listOrders(user: AuthUser, filter: { status?: OrderStatus | undefined }) {
+/** One page of the orders this user can see, newest first. `next` leads to the following page. */
+export async function listOrders(user: AuthUser, query: ListQuery) {
   const where: string[] = [];
   const params: unknown[] = [];
-  if (user.role !== 'admin') {
-    params.push(user.id);
-    where.push(`${ownerColumn[user.role]} = $${params.length}`);
-  }
-  if (filter.status) {
-    params.push(filter.status);
-    where.push(`status = $${params.length}`);
-  }
+  const only = (condition: string, value: unknown) => {
+    if (value === undefined) return;
+    params.push(value);
+    where.push(condition.replace('?', `$${params.length}`));
+  };
+  if (user.role !== 'admin') only(`${ownerColumn[user.role]} = ?`, user.id);
+  only('status = ?', query.status);
+  only('customer_id = ?', query.customer_id);
+  only('restaurant_id = ?', query.restaurant_id);
+  only('rider_id = ?', query.rider_id);
+  only('placed_at >= ?', query.from);
+  only('placed_at < ?', query.to);
+  if (query.refund_due !== undefined) where.push(query.refund_due ? 'refund_owed > 0' : 'refund_owed = 0');
+  // Continues after the last order of the page before. Counting pages instead would skip orders when some
+  // of them change status in between.
+  only('(placed_at, id) < (SELECT placed_at, id FROM orders WHERE id = ?)', query.after);
+
   const { rows } = await pool.query<OrderRow>(
     `SELECT * FROM orders ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
-      ORDER BY placed_at DESC LIMIT 50`,
+      ORDER BY placed_at DESC, id DESC LIMIT ${query.limit + 1}`, // one more, to see whether there is a next page
     params,
   );
-  const items = await loadItems(pool, rows.map((o) => o.id));
-  return rows.map((o) => toView(o, items.get(o.id)!));
+  const page = rows.slice(0, query.limit);
+  return { orders: await viewOrders(pool, page, user), next: rows.length > page.length ? page.at(-1)!.id : null };
 }
 
 // ---------- changing status ----------
@@ -213,7 +242,8 @@ async function promiseSeconds(db: Db, order: OrderRow): Promise<number> {
   );
   const { lat, lng, prep_minutes } = rows[0]!;
   const drop = { lat: order.drop_lat, lng: order.drop_lng };
-  return secondsLeft({ status: 'ACCEPTED', accepted_at: null, prep_minutes, pickup: { lat, lng }, drop }, null)!;
+  const nothingYet = { accepted_at: null, ready_at: null, assigned_at: null, picked_up_at: null };
+  return secondsLeft({ status: 'ACCEPTED', ...nothingYet, prep_minutes, pickup: { lat, lng }, drop }, null)!;
 }
 
 /**
@@ -225,32 +255,57 @@ export async function applyTransition(
   order: OrderRow,
   to: Exclude<OrderStatus, 'PLACED'>,
   actorId: string | null,
-  data: object = {},
+  data: { reason?: string | undefined; rider_distance_m?: number | null } = {},
 ): Promise<OrderRow> {
   const promise = to === 'ACCEPTED' ? await promiseSeconds(db, order) : null;
+  const cancelled = to === 'CANCELLED';
   const { rows } = await db.query<OrderRow>(
     `UPDATE orders SET status = $2, ${stampColumn[to]} = now(),
-            promised_at = coalesce(now() + $3::float * interval '1 second', promised_at)
+            promised_at = coalesce(now() + $3::float * interval '1 second', promised_at),
+            cancel_reason = $4,
+            -- Everything the customer paid, except what an admin already sent back.
+            refund_owed = CASE WHEN $5 THEN greatest(0, (SELECT coalesce(sum(amount), 0) FROM payment_events WHERE order_id = $1) - refunded)
+                               ELSE refund_owed END
       WHERE id = $1 RETURNING *`,
-    [order.id, to, promise],
+    [order.id, to, promise, (cancelled && data.reason) || null, cancelled],
   );
   await addEvent(db, order.id, 'STATUS_CHANGED', { from: order.status, to, ...data }, actorId);
 
   // A slot is held from the moment an offer is sent until the order is delivered or cancelled.
   if (to === 'DELIVERED' && order.rider_id) await releaseSlot(db, order.rider_id);
-  if (to === 'CANCELLED') {
-    // Locks the offer (after the order), then the rider: the same order as dispatch.
-    const offers = await db.query<{ id: string; rider_id: string }>(
-      `UPDATE offers SET status = 'CANCELLED'
-        WHERE order_id = $1 AND status IN ('PENDING', 'ACCEPTED') RETURNING id, rider_id`,
-      [order.id],
-    );
-    for (const offer of offers.rows) {
-      await releaseSlot(db, offer.rider_id);
-      await addEvent(db, order.id, 'OFFER_CANCELLED', { offer_id: offer.id, rider_id: offer.rider_id }, actorId);
-    }
-  }
+  if (cancelled) await withdrawOffer(db, order.id, actorId);
   return rows[0]!;
+}
+
+/** Ends the order's open or accepted offer, if there is one. The order must be locked. */
+async function withdrawOffer(db: pg.ClientBase, orderId: string, actorId: string | null): Promise<void> {
+  // Locks the offer (after the order), then the rider: the same order as dispatch.
+  const { rows } = await db.query<{ id: string; rider_id: string }>(
+    `UPDATE offers SET status = 'CANCELLED'
+      WHERE order_id = $1 AND status IN ('PENDING', 'ACCEPTED') RETURNING id, rider_id`,
+    [orderId],
+  );
+  for (const offer of rows) {
+    await releaseSlot(db, offer.rider_id);
+    await addEvent(db, orderId, 'OFFER_CANCELLED', { offer_id: offer.id, rider_id: offer.rider_id }, actorId);
+  }
+}
+
+/** Only call this after the commit. Doesn't wait: Redis may be slow, and the sweep repairs what gets lost. */
+export function announceChange(orderId: string, from: OrderStatus, to: OrderStatus, actorId: string | null): void {
+  waitUntil(emitOrderChange({ orderId, from, to, actorId, at: new Date() }));
+}
+
+const NOT_THERE_M = 500;
+
+/** How far the rider is from where they say they are, in metres. Undefined if Redis can't tell us. */
+async function riderDistance(order: { lat: number; lng: number }, riderId: string): Promise<number | null | undefined> {
+  try {
+    const last = await lastPosition(riderId);
+    return last && last.at > Date.now() - ONLINE_MS ? Math.round(metresBetween(last, order)) : null; // null: no signal
+  } catch {
+    return undefined;
+  }
 }
 
 export async function changeStatus(
@@ -258,6 +313,7 @@ export async function changeStatus(
   orderId: string,
   input: { status: OrderStatus; reason?: string | undefined },
 ) {
+  const evidence = await whereIsTheRider(user, orderId, input.status);
   const result = await tx(async (db) => {
     // The lock makes simultaneous changes to one order take turns. Each one then
     // sees the status the previous one left, so two can't both pass the check.
@@ -266,20 +322,74 @@ export async function changeStatus(
     const decision = decide(order, user, input.status);
     if (decision.kind === 'unchanged') return { order, from: null };
     const to = decision.transition.to as Exclude<OrderStatus, 'PLACED'>;
-    const updated = await applyTransition(db, order, to, user.id, input.reason ? { reason: input.reason } : {});
+    const data = { ...(input.reason && { reason: input.reason }), ...evidence };
+    const updated = await applyTransition(db, order, to, user.id, data);
     return { order: updated, from: order.status };
   });
 
-  // Only now, after the commit, tell the rest of the system.
   if (result.from) {
-    await emitOrderChange({
-      orderId,
-      from: result.from,
-      to: result.order.status,
-      actorId: user.id,
-      at: new Date(),
-    });
+    announceChange(orderId, result.from, result.order.status, user.id);
+    const distance = evidence?.rider_distance_m;
+    if (distance === null || (distance !== undefined && distance > NOT_THERE_M)) {
+      // The change is saved, so failing to note this mustn't fail the request.
+      await reportProblem('RIDER_NOT_THERE', { subject: `${orderId} ${input.status}`, orderId, data: evidence })
+        .catch((err: Error) => console.error('Problem not saved:', err.message));
+    }
   }
-  const items = await loadItems(pool, [orderId]);
-  return toView(result.order, items.get(orderId)!);
+  return viewOrder(pool, result.order, user);
+}
+
+/**
+ * The evidence for "picked up" and "delivered": how far the rider was from the restaurant or the customer.
+ * It is written into the order's history, and a rider who wasn't there becomes a problem for ops. It doesn't
+ * refuse the move: GPS fails inside buildings, and an honest rider at the door must be able to go on.
+ */
+async function whereIsTheRider(user: AuthUser, orderId: string, to: OrderStatus) {
+  if (user.role !== 'rider' || (to !== 'PICKED_UP' && to !== 'DELIVERED')) return undefined;
+  const place = to === 'PICKED_UP' ? 'r.lat, r.lng' : 'o.drop_lat AS lat, o.drop_lng AS lng';
+  const { rows } = await pool.query<{ lat: number; lng: number }>(
+    `SELECT ${place} FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1 AND o.rider_id = $2`,
+    [orderId, user.id],
+  );
+  if (!rows[0]) return undefined; // not their order: decide() says so
+  const distance = await riderDistance(rows[0], user.id);
+  return distance === undefined ? undefined : { rider_distance_m: distance };
+}
+
+/**
+ * Takes the order away from its rider, so that dispatch finds another one. Riders can give an order back
+ * before they pick it up. Admins can also do it afterwards, when a rider has vanished with the food: the
+ * order is READY again, and from there an admin can also cancel it.
+ */
+export async function removeRider(user: AuthUser, orderId: string, reason?: string | undefined) {
+  const { before, after } = await tx(async (db) => {
+    const order = await lockOrder(db, orderId);
+    if (!order) throw notFound();
+    if (user.role !== 'admin' && !(user.role === 'rider' && order.rider_id === user.id)) {
+      throw new ApiError(403, 'FORBIDDEN', 'Only the assigned rider or an admin can do this');
+    }
+    const possible = order.status === 'READY' || (order.status === 'PICKED_UP' && user.role === 'admin');
+    if (!order.rider_id || !possible) {
+      throw new ApiError(409, 'NO_RIDER_TO_REMOVE', `Not possible: the order is ${order.status}${order.rider_id ? '' : ' and has no rider'}`);
+    }
+    await withdrawOffer(db, orderId, user.id);
+    const { rows } = await db.query<OrderRow>(
+      `UPDATE orders SET status = 'READY', rider_id = NULL, assigned_at = NULL, picked_up_at = NULL
+        WHERE id = $1 RETURNING *`,
+      [orderId],
+    );
+    await addEvent(db, orderId, 'RIDER_REMOVED', { rider_id: order.rider_id, from: order.status, reason }, user.id);
+    return { before: order, after: rows[0]! };
+  });
+  announceChange(orderId, before.status, 'READY', user.id); // looks for a new rider, and tells the customer
+  return viewOrder(pool, after, user);
+}
+
+/** The customer says something is wrong. It goes to a person, also after the delivery. */
+export async function reportOrder(customer: AuthUser, orderId: string, message: string): Promise<void> {
+  const { rows } = await pool.query<{ customer_id: string }>('SELECT customer_id FROM orders WHERE id = $1', [orderId]);
+  if (!rows[0]) throw notFound();
+  if (rows[0].customer_id !== customer.id) throw new ApiError(403, 'FORBIDDEN', 'This is not your order');
+  await addEvent(pool, orderId, 'CUSTOMER_REPORT', { message }, customer.id);
+  await reportProblem('CUSTOMER_REPORT', { subject: orderId, orderId, data: { message }, reopen: true });
 }

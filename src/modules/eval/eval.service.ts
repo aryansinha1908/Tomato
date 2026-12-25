@@ -4,11 +4,12 @@ import type { Role } from '../auth/auth.schema.js';
 import { signToken } from '../auth/token.js';
 import type { ActorsInput } from './eval.schema.js';
 
-// One query per role however many we need. No password, so nobody can log in as them.
+// One query per role however many we need. No password, so nobody can log in as them, and `is_test`, so
+// their tokens stop working when test mode is switched off.
 async function insertUsers(db: pg.ClientBase, role: Role, count: number): Promise<string[]> {
   const { rows } = await db.query<{ id: string }>(
-    `INSERT INTO users (role, name)
-     SELECT $1::user_role, 'Test ' || $1::text || ' ' || n FROM generate_series(1, $2::int) n
+    `INSERT INTO users (role, name, is_test)
+     SELECT $1::user_role, 'Test ' || $1::text || ' ' || n, true FROM generate_series(1, $2::int) n
      RETURNING id`,
     [role, count],
   );

@@ -7,6 +7,7 @@ import { type Actor, makeUser } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
 
 const call = serve(createApp({ evalHooks: false }));
+const testMode = serve(createApp({ evalHooks: true }));
 const ping = (rider: Actor, body: unknown, token: string | undefined = rider.token) =>
   call('POST', `/api/riders/${rider.id}/location`, { token, body });
 const silentFor = (rider: Actor, seconds: number) => redis.zadd('riders:seen', Date.now() - seconds * 1000, rider.id);
@@ -22,13 +23,23 @@ describe('POST /api/riders/:id/location', () => {
     listener.on('message', (_channel, text) => messages.push(JSON.parse(text)));
     await listener.subscribe(`rider:${rider.id}`);
 
-    expect((await ping(rider, { lat: 0, lng: 0 })).status).toBe(204);
+    expect((await ping(rider, { lat: SHOP.lat + 0.002, lng: SHOP.lng })).status).toBe(204);
     expect((await ping(rider, SHOP)).status).toBe(204);
     expect(await nearby(SHOP.lat, SHOP.lng, 3)).toEqual([{ id: rider.id, distance: 0 }]);
-    expect(await nearby(0, 0, 3)).toEqual([]);
     await expect.poll(() => messages.length).toBe(2);
     expect(messages[1]).toEqual({ ...SHOP, at: expect.any(Number) });
     listener.disconnect();
+  });
+
+  it('refuses a position nobody can have reached, except in test mode', async () => {
+    const rider = await makeUser('rider');
+    await ping(rider, { lat: 0, lng: 0 });
+    const jump = await ping(rider, SHOP);
+    expect([jump.status, jump.body.error.code]).toEqual([422, 'IMPOSSIBLE_JUMP']);
+    expect(await idsNear()).toEqual([]);
+    const path = `/api/riders/${rider.id}/location`; // the judges' riders drive at 720 km/h
+    expect((await testMode('POST', path, { token: rider.token, body: SHOP })).status).toBe(204);
+    expect(await idsNear()).toEqual([rider.id]);
   });
 
   it.each([
@@ -111,8 +122,8 @@ describe('GET /api/riders', () => {
     const { status, body } = await call('GET', '/api/riders', { token: admin.token });
     expect(status).toBe(200);
     expect(body.riders).toEqual([
-      { id: online.id, name: 'Test rider', capacity: 3, slots_used: 0, online: true, last_seen: expect.any(String) },
-      { id: silent.id, name: 'Test rider', capacity: 2, slots_used: 0, online: false, last_seen: expect.any(String) },
+      { id: online.id, name: 'Test rider', capacity: 3, slots_used: 0, online: true, last_seen: expect.any(String), location: { lat: expect.closeTo(SHOP.lat + 1 / 111.32, 4), lng: expect.closeTo(SHOP.lng, 4) } },
+      { id: silent.id, name: 'Test rider', capacity: 2, slots_used: 0, online: false, last_seen: expect.any(String), location: expect.any(Object) },
     ]);
     expect(Date.now() - Date.parse(body.riders[1].last_seen)).toBeGreaterThan(599_000);
     expect((await call('GET', '/api/riders', { token: online.token })).status).toBe(403);

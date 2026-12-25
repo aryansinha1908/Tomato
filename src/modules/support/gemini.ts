@@ -43,7 +43,7 @@ export function gemini({ apiKey, models, url = 'https://generativelanguage.googl
       const steps = await nextSteps(
         {
           model,
-          store: false, // Google keeps no copy, so we send the whole conversation every time
+          store: false, // we send the whole conversation every time. On the free plan, Google may still use it for training
           system_instruction: system,
           ...(tools.length && { tools: tools.map((t) => ({ type: 'function', ...t })) }),
           generation_config: { thinking_level: 'low' },

@@ -24,12 +24,14 @@ if (!secret) throw new Error('WEBHOOK_SECRET is not set. Add it to .env');
 const CAPACITY = 2;
 const PING_MS = 5_000;
 const POLL_MS = 1_000;
-const METRES_PER_S = 200; // about 30 times faster than a real scooter, so a delivery takes seconds
+const METRES_PER_S = 200; // 720 km/h, about 30 times faster than a real scooter, so a delivery takes seconds
+const DISTRICTS = 5; // restaurants stand in this many places, up to 2 km from the centre
 const DRAIN_MS = 100_000; // how long to wait for the last orders: an ignored offer costs 30 s
 const TRACKED = Math.min(30, ORDERS); // orders whose customer watches the live stream
 
 type Point = { lat: number; lng: number };
 type Actor = { id: string; token: string };
+type Restaurant = Actor & { place: Point };
 const CENTRE = { lat: 12.9716, lng: 77.5946 };
 const chance = (p: number) => Math.random() < p;
 const around = (p: Point, km: number): Point => {
@@ -76,6 +78,7 @@ async function call(kind: string, method: string, path: string, req: Request, ok
 type Order = {
   id: string;
   customer: Actor;
+  shop: Point;
   drop: Point;
   readyAt?: number;
   offeredAt?: number;
@@ -91,14 +94,19 @@ let lateAccepted = 0;
 const watched = { streams: 0, good: 0, delays: [] as number[] };
 let done = false;
 
-const created = await call('create actors', 'POST', '/api/eval/actors', {
-  json: { riders: RIDERS, restaurants: 20, customers: 50, near: CENTRE, rider_capacity: CAPACITY },
-}, [201]);
-if (created.status !== 201) {
-  console.error(`Could not create test users at ${url}: ${created.status} ${JSON.stringify(created.body)}`);
+type Actors = Record<'riders' | 'restaurants' | 'customers', Actor[]>;
+async function create(json: object): Promise<Actors> {
+  const { status, body } = await call('create actors', 'POST', '/api/eval/actors', { json: { near: CENTRE, ...json } }, [201]);
+  if (status === 201) return body as Actors;
+  console.error(`Could not create test users at ${url}: ${status} ${JSON.stringify(body)}`);
   process.exit(1);
 }
-const { riders, restaurants, customers } = created.body as Record<'riders' | 'restaurants' | 'customers', Actor[]>;
+const { riders, customers } = await create({ riders: RIDERS, customers: 50, rider_capacity: CAPACITY });
+// The test hook puts all restaurants of one call in one place, so ask once per place.
+const places = [CENTRE, ...Array.from({ length: DISTRICTS - 1 }, () => around(CENTRE, 2))];
+const restaurants: Restaurant[] = (
+  await Promise.all(places.map(async (place) => (await create({ restaurants: 4, near: place })).restaurants.map((r) => ({ ...r, place }))))
+).flat();
 const pick = <T>(list: T[]): T => list[Math.floor(Math.random() * list.length)]!;
 
 // ---------- customers, restaurants and the payment provider ----------
@@ -112,8 +120,8 @@ async function pay(order: Order, total: number) {
 }
 
 async function placeOrder(n: number) {
-  const [customer, restaurant] = [pick(customers!), pick(restaurants!)];
-  const drop = around(CENTRE, 2);
+  const [customer, restaurant] = [pick(customers), pick(restaurants)];
+  const drop = around(restaurant.place, 3);
   const request = {
     token: customer.token,
     headers: { 'idempotency-key': randomUUID() },
@@ -125,7 +133,7 @@ async function placeOrder(n: number) {
   if (new Set(made.map((o) => o.id)).size > 1) duplicatesMade++;
   if (!made[0]) return;
 
-  const order: Order = { id: made[0].id, customer, drop, riders: new Set() };
+  const order: Order = { id: made[0].id, customer, shop: restaurant.place, drop, riders: new Set() };
   orders.set(order.id, order);
   const watching = n < TRACKED ? watch(order) : undefined;
   await pay(order, made[0].total);
@@ -183,7 +191,7 @@ async function ride(rider: Actor) {
       const job = jobs[0];
       let arrived = false;
       if (job) {
-        const target = job.pickedUp ? job.order.drop : CENTRE; // test restaurants are all at the centre
+        const target = job.pickedUp ? job.order.drop : job.order.shop;
         const left = metresBetween(at, target);
         const share = Math.min(1, ((PING_MS / 1000) * METRES_PER_S) / Math.max(left, 1));
         at = { lat: at.lat + (target.lat - at.lat) * share, lng: at.lng + (target.lng - at.lng) * share };
@@ -245,7 +253,7 @@ const start = performance.now();
 const delivered = () => [...orders.values()].filter((o) => o.deliveredAt).length;
 const progress = setInterval(() => console.log(`  ${Math.round((performance.now() - start) / 1000)} s: ${orders.size} placed, ${delivered()} delivered`), 15_000);
 
-const city = riders!.map(ride);
+const city = riders.map(ride);
 await sleep(PING_MS); // every rider has pinged once
 const placing = Promise.all(
   Array.from({ length: ORDERS }, async (_, n) => {
@@ -275,6 +283,8 @@ const ms = (list: number[]) => `median ${Math.round(percentile(list, 0.5))} ms, 
 const double = all.filter((o) => o.riders.size > 1).length;
 const firstOffer = all.flatMap((o) => (o.readyAt && o.offeredAt ? [Math.max(0, o.offeredAt - o.readyAt)] : []));
 
+// Not a claim about real traffic: riders are 30 times too fast, and the food is ready in seconds. What it
+// does show is that nothing is assigned twice, lost or doubled while many things happen at the same moment.
 console.log(`
 Delivered               ${delivered()} of ${ORDERS} in ${seconds.toFixed(0)} s
 Double assignments      ${double}

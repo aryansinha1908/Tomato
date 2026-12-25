@@ -31,6 +31,12 @@ describe('parseConfig', () => {
     expect(() => parseConfig({ ...valid, JWT_SECRET: 'secret' })).toThrow(/JWT_SECRET/);
   });
 
+  it("only accepts the judges' public webhook secret in test mode", () => {
+    const secret = { ...valid, WEBHOOK_SECRET: 'whsec_aiopen_r2_test' };
+    expect(() => parseConfig(secret)).toThrow(/WEBHOOK_SECRET.*public/);
+    expect(parseConfig({ ...secret, EVAL_HOOKS_ENABLED: 'true' }).WEBHOOK_SECRET).toBe('whsec_aiopen_r2_test');
+  });
+
   it('makes the TLS check explicit in Neon URLs, and changes nothing else', () => {
     const neon = 'postgresql://user:p%40ss@x.neon.tech/db?channel_binding=require&sslmode=require';
     expect(parseConfig({ ...valid, DATABASE_URL: neon }).DATABASE_URL).toBe(

@@ -1,28 +1,50 @@
-import { Router } from 'express';
-import { requireAuth, requireRole, requireSelf } from '../../api/middleware/auth.js';
+import { type RequestHandler, Router } from 'express';
+import { currentUser, requireAuth, requireOwnAccount, requireRole, requireSelf } from '../../api/middleware/auth.js';
 import { idParams, validate } from '../../shared/validation.js';
-import { menuItemBody } from './restaurant.schema.js';
-import { addMenuItem, listMenu, listRestaurants } from './restaurant.service.js';
+import { dishParams, menuItemBody, menuItemChange, restaurantChange, restaurantQuery } from './restaurant.schema.js';
+import {
+  addMenuItem,
+  changeMenuItem,
+  changeRestaurant,
+  getRestaurant,
+  listMenu,
+  listRestaurants,
+  removeMenuItem,
+} from './restaurant.service.js';
 
 export const restaurantRoutes = Router();
 
-restaurantRoutes.get('/api/restaurants', requireAuth, async (_req, res) => {
-  res.json({ restaurants: await listRestaurants() });
+restaurantRoutes.get('/api/restaurants', requireAuth, async (req, res) => {
+  res.json(await listRestaurants(validate(restaurantQuery, req.query), req.app.locals.testMode));
+});
+
+restaurantRoutes.get('/api/restaurants/:id', requireAuth, async (req, res) => {
+  res.json(await getRestaurant(validate(idParams, req.params).id));
 });
 
 restaurantRoutes.get('/api/restaurants/:id/menu', requireAuth, async (req, res) => {
   const { id } = validate(idParams, req.params);
-  res.json({ items: await listMenu(id) });
+  res.json({ items: await listMenu(id, currentUser(req).id === id) });
 });
 
-// A restaurant edits only its own menu.
-restaurantRoutes.post(
-  '/api/restaurants/:id/menu',
-  requireAuth,
-  requireRole('restaurant'),
-  requireSelf,
-  async (req, res) => {
-    const { id } = validate(idParams, req.params);
-    res.status(201).json(await addMenuItem(id, validate(menuItemBody, req.body)));
-  },
-);
+// A restaurant edits only itself and its own menu.
+const owner: RequestHandler[] = [requireAuth, requireRole('restaurant'), requireSelf];
+
+restaurantRoutes.patch('/api/restaurants/:id', ...owner, requireOwnAccount, async (req, res) => {
+  res.json(await changeRestaurant(currentUser(req).id, validate(restaurantChange, req.body)));
+});
+
+restaurantRoutes.post('/api/restaurants/:id/menu', ...owner, async (req, res) => {
+  res.status(201).json(await addMenuItem(currentUser(req).id, validate(menuItemBody, req.body)));
+});
+
+restaurantRoutes.patch('/api/restaurants/:id/menu/:dishId', ...owner, requireOwnAccount, async (req, res) => {
+  const { id, dishId } = validate(dishParams, req.params);
+  res.json(await changeMenuItem(id, dishId, validate(menuItemChange, req.body)));
+});
+
+restaurantRoutes.delete('/api/restaurants/:id/menu/:dishId', ...owner, requireOwnAccount, async (req, res) => {
+  const { id, dishId } = validate(dishParams, req.params);
+  await removeMenuItem(id, dishId);
+  res.status(204).end();
+});

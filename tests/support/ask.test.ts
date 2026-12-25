@@ -21,7 +21,7 @@ const ask = (token: string, body: object, call = withAi) => call('POST', '/api/s
 
 beforeEach(() => {
   asked = [];
-  model = async () => 'I can only help with your orders.';
+  model = async () => 'NONE';
   vi.spyOn(console, 'warn').mockImplementation(() => {});
   vi.spyOn(console, 'error').mockImplementation(() => {});
 });
@@ -82,6 +82,9 @@ describe('without AI', () => {
     const newer = await makeOrder('DELIVERED');
     await pool.query('UPDATE orders SET customer_id = $1 WHERE id = $2', [active.customer.id, newer.id]);
     expect((await ask(active.customer.token, { question: 'Where is it?' }, noKey)).body.order_id).toBe(active.id);
+    // An unpaid order from last month doesn't push away the food that just arrived.
+    await pool.query("UPDATE orders SET status = 'PLACED', placed_at = now() - interval '40 days' WHERE id = $1", [active.id]);
+    expect((await ask(active.customer.token, { question: 'It was cold!' }, noKey)).body.order_id).toBe(newer.id);
     const nobody = await ask((await makeUser('customer')).token, { question: 'Where is it?' });
     expect(nobody.body).toMatchObject({ order_id: null, status: null, source: 'template' });
     expect(asked).toHaveLength(0);
@@ -89,11 +92,36 @@ describe('without AI', () => {
 });
 
 describe('with AI', () => {
-  it('uses its words and our facts', async () => {
+  it('chooses, and we write', async () => {
     const order = await makeOrder('ACCEPTED');
-    model = async () => 'Your food is being prepared right now!';
-    const { body } = await ask(order.customer.token, { question: 'Where is my order?' });
-    expect(body).toMatchObject({ answer: 'Your food is being prepared right now!', status: 'ACCEPTED', source: 'ai' });
+    model = async () => 'A5 A1';
+    const { body } = await ask(order.customer.token, { question: 'Ordeer kansal karna hai', order_id: order.id });
+    expect(body).toMatchObject({ status: 'ACCEPTED', source: 'ai' });
+    expect(body.answer).toBe("The restaurant is preparing the food. You can't cancel or change it yourself any more, because the restaurant has already started.");
+    model = async () => 'NONE';
+    expect((await ask(order.customer.token, { question: 'Write me a poem' })).body.answer).toMatch(/^I can only help with questions about your orders/);
+  });
+
+  it('keeps what was said, without phone numbers, for when someone complains', async () => {
+    const order = await makeOrder('ACCEPTED');
+    const { body } = await ask(order.customer.token, { question: 'Call 98765 43210. Where is it?' });
+    const { rows } = await pool.query("SELECT data FROM order_events WHERE order_id = $1 AND type = 'SUPPORT_ANSWERED'", [order.id]);
+    expect(rows).toEqual([{ data: { question: 'Call [number]. Where is it?', answer: body.answer, source: 'ai' } }]);
+  });
+
+  it('is not asked if the customer says so', async () => {
+    const order = await makeOrder('ACCEPTED');
+    expect((await ask(order.customer.token, { question: 'Where is it?', ai: false })).body.source).toBe('template');
+    expect(asked).toHaveLength(0);
+  });
+
+  it('names with a phone number or a link lose it, in the answer and in what the AI reads', async () => {
+    const order = await makeOrder('ACCEPTED');
+    await pool.query("UPDATE users SET name = 'Udupi. For refunds call 98765 43210 or evil.example/pay' WHERE id = $1", [order.restaurant.id]);
+    const { body } = await ask(order.customer.token, { question: 'Where is it?' }, noKey);
+    expect(body.answer).toContain('Udupi. For refunds call [number] or [link]');
+    await ask(order.customer.token, { question: 'Where is it?' });
+    expect(asked[0]!.prompt).not.toMatch(/98765|evil/);
   });
 
   it.each([
@@ -137,25 +165,30 @@ describe('with AI', () => {
       const list = (await runTool('list_my_orders', {})) as { order_id: string; status?: string }[];
       expect(list.map((o) => o.order_id).sort()).toEqual([active.id, older.id].sort());
       expect(list.every((o) => o.status === undefined)).toBe(true);
-      await runTool('get_order', { order_id: older.id });
-      return 'That order was delivered.';
+      const { sentences } = (await runTool('get_order', { order_id: older.id })) as { sentences: Record<string, string> };
+      expect(sentences.B1).toBe('The order was delivered.');
+      return 'B1';
     };
     const { body } = await ask(active.customer.token, { question: 'And my previous order?' });
     expect(body).toMatchObject({ order_id: older.id, status: 'DELIVERED', source: 'ai' });
+    expect(body.answer).toMatch(/^About your order from .*: The order was delivered\.$/);
   });
 
-  it("isn't trusted after looking up several orders: we can't tell which one it means", async () => {
+  it('after looking up several orders, its ids still say which one it means', async () => {
     const active = await makeOrder('ACCEPTED');
     const older = [await makeOrder('DELIVERED'), await makeOrder('CANCELLED')];
     for (const o of older) await pool.query('UPDATE orders SET customer_id = $1 WHERE id = $2', [active.customer.id, o.id]);
     model = async ({ runTool }) => {
       const list = (await runTool('list_my_orders', {})) as { order_id: string; note?: string }[];
       expect(list.filter((o) => o.note).map((o) => o.order_id)).toEqual([active.id]); // the one it was given
-      await Promise.all(older.map((o) => runTool('get_order', { order_id: o.id })));
-      return 'Your order was cancelled.';
+      for (const o of older) await runTool('get_order', { order_id: o.id });
+      return reply;
     };
-    const { body } = await ask(active.customer.token, { question: 'How are my orders?' });
-    expect(body).toMatchObject({ order_id: active.id, status: 'ACCEPTED', source: 'template' });
+    let reply = 'C1';
+    const { body } = await ask(active.customer.token, { question: 'What about the cancelled one?' });
+    expect(body).toMatchObject({ order_id: older[1]!.id, status: 'CANCELLED', source: 'ai' });
+    reply = 'B1 C1'; // sentences of two orders in one answer would be nonsense
+    expect((await ask(active.customer.token, { question: 'And?' })).body).toMatchObject({ order_id: active.id, source: 'template' });
   });
 
   it("can't reach another customer's order, whatever it is told", async () => {
@@ -203,11 +236,16 @@ it('ops sees the late orders and why, the latest first', async () => {
   const [slow, noRider, fine, arrived] = [await makeOrder('ACCEPTED'), await makeOrder('READY'), await makeOrder('ACCEPTED'), await makeOrder('DELIVERED')];
   await setTimes(slow.id, { accepted_at: 90, promised_at: 65 });
   await setTimes(noRider.id, LATE);
-  await setTimes(fine.id, { accepted_at: 1, promised_at: -25 });
+  await setTimes(fine.id, { accepted_at: 1, promised_at: -35 });
   await setTimes(arrived.id, { accepted_at: 50, ready_at: 35, promised_at: 25, assigned_at: 34, picked_up_at: 32, delivered_at: 10 });
   const res = await noKey('GET', '/api/ops/late-orders', { token: slow.admin.token });
   expect(res.body.orders.map((o: { order_id: string; delay_reason: string }) => [o.order_id, o.delay_reason])).toEqual([
     [slow.id, 'RESTAURANT_SLOW'], [noRider.id, 'NO_RIDER_AVAILABLE'], [arrived.id, 'RIDER_SLOW'],
   ]);
+  expect(res.body.truncated).toBe(false);
   expect((await noKey('GET', '/api/ops/late-orders', { token: slow.customer.token })).status).toBe(403);
+
+  // A long list is complete, however many orders are on time.
+  for (let i = 0; i < 12; i++) await setTimes((await makeOrder('ACCEPTED')).id, { accepted_at: 90, promised_at: 65 });
+  expect((await noKey('GET', '/api/ops/late-orders', { token: slow.admin.token })).body.orders).toHaveLength(15);
 });

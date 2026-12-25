@@ -19,10 +19,10 @@ export async function demoLoginsOn(): Promise<{ role: Role; email: string }[]> {
   for (const account of accounts) {
     if (await setPassword(account.email, account.role, DEMO_PASSWORD)) continue;
     if (account.role === 'admin') {
-      await createAdmin(account);
+      await createAdmin(account, { test: true });
       continue;
     }
-    const { user } = await register(account);
+    const { user } = await register(account, { test: true });
     if (account.role === 'restaurant') {
       await addMenuItem(user.id, { name: 'Masala dosa', price: 120, available: true });
       await addMenuItem(user.id, { name: 'Filter coffee', price: 40, available: true });

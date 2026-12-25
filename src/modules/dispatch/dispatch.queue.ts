@@ -28,7 +28,7 @@ function getQueue(): Queue {
 async function add<N extends keyof Jobs>(name: N, data: Jobs[N], delay = 0): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const tooSlow = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`Redis did not accept the ${name} job in time`)), 2_000);
+    timer = setTimeout(() => reject(new Error(`Redis did not accept the ${name} job in time`)), 1_000);
   });
   try {
     await Promise.race([getQueue().add(name, data, { delay }), tooSlow]);

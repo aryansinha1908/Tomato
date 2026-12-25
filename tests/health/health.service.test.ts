@@ -13,6 +13,7 @@ describe('checkHealth', () => {
       status: 'ok',
       postgres: 'up',
       redis: 'up',
+      dispatch: 'ok',
     });
   });
 
@@ -21,7 +22,13 @@ describe('checkHealth', () => {
       status: 'unavailable',
       postgres: 'down',
       redis: 'up',
+      dispatch: 'ok',
     });
+  });
+
+  it('says when nobody is looking for riders, but stays ok: the API itself works', async () => {
+    expect(await checkHealth({ postgres: up, redis: up, dispatchStalled: async () => true })).toMatchObject({ status: 'ok', dispatch: 'stalled' });
+    expect(await checkHealth({ postgres: up, redis: up, dispatchStalled: broken })).toMatchObject({ status: 'ok', dispatch: 'ok' });
   });
 
   it('answers even if a check never finishes', async () => {

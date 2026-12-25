@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
 import { closeOffer, dispatch, expire } from '../../src/modules/dispatch/dispatch.service.js';
-import { sweep } from '../../src/modules/dispatch/sweep.js';
+import { repairSlots, sweep } from '../../src/modules/dispatch/sweep.js';
 import { expectConsistent, reset, riderAt } from '../helpers/dispatch.js';
 import { type Actor, eventTypes, makeOrder, makeUser, slotsUsed } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
@@ -41,7 +41,7 @@ describe('choosing a rider', () => {
     const [far, near] = [await riderAt(2), await riderAt(1)];
     const order = await makeOrder('READY');
     expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: near.id });
-    expect(await offersOf(near)).toEqual([{ offer_id: expect.any(String), order_id: order.id }]);
+    expect(await offersOf(near)).toMatchObject([{ offer_id: expect.any(String), order_id: order.id }]);
     expect(await offersOf(far)).toEqual([]);
     expect([await slotsUsed(near.id), await slotsUsed(far.id)]).toEqual([1, 0]);
     expect(await eventTypes(order.id)).toEqual(['OFFER_SENT']);
@@ -243,7 +243,7 @@ describe('sweep', () => {
       await call('POST', `/api/orders/${first.id}/status`, { token: rider.token, body: { status } });
     }
     await run();
-    expect(await offersOf(rider)).toEqual([{ offer_id: expect.any(String), order_id: second.id }]);
+    expect(await offersOf(rider)).toMatchObject([{ offer_id: expect.any(String), order_id: second.id }]);
   });
 
   it('repairs a lost dispatch job and a lost expiry job', async () => {
@@ -288,7 +288,7 @@ describe('sweep', () => {
     expect(await eventTypes(order.id)).toEqual(['NO_RIDER_AVAILABLE']);
     const rider = await riderAt(1);
     await sweep({ longWaits: true });
-    expect(await offersOf(rider)).toEqual([{ offer_id: expect.any(String), order_id: order.id }]);
+    expect(await offersOf(rider)).toMatchObject([{ offer_id: expect.any(String), order_id: order.id }]);
   });
 
   it('two workers sweeping at once send one offer per order', async () => {
@@ -297,5 +297,194 @@ describe('sweep', () => {
     for (const order of orders) await readySince(order.id, 5);
     await Promise.all([run(), run(), run()]);
     for (const order of orders) expect(await eventTypes(order.id)).toEqual(['OFFER_SENT']);
+  });
+});
+
+describe('riders who say no, go home or stop looking', () => {
+  const decline = (rider: Actor, offerId: string) => call('POST', `/api/riders/${rider.id}/offers/${offerId}/decline`, { token: rider.token });
+
+  it('an offer says where to go and how far, but not the exact address', async () => {
+    const rider = await riderAt(1);
+    await offered(rider);
+    const [offer] = (await call('GET', `/api/riders/${rider.id}/offers`, { token: rider.token })).body.offers;
+    expect(offer).toMatchObject({ pickup: { name: 'Test restaurant', lat: 12.97, lng: 77.59 }, drop_area: { lat: 12.98, lng: 77.6 }, trip_m: 1500 });
+    expect(offer.distance_m).toBeGreaterThan(990);
+    expect(Date.parse(offer.expires_at)).toBeGreaterThan(Date.now());
+  });
+
+  it('declining frees the slot, and the next rider is asked', async () => {
+    const [near, far] = [await riderAt(1), await riderAt(2)];
+    const { order, offerId } = await offered(near);
+    expect((await decline(near, offerId)).status).toBe(204);
+    expect(await slotsUsed(near.id)).toBe(0);
+    expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: far.id });
+    expect((await decline(near, offerId)).status).toBe(204); // again: still declined
+    expect((await decline(near, (await offersOf(far))[0]!.offer_id)).status).toBe(404); // not theirs
+    expect(await eventTypes(order.id)).toEqual(['OFFER_SENT', 'OFFER_DECLINED', 'OFFER_SENT']);
+  });
+
+  it("the only rider who just said no isn't asked again at once", async () => {
+    const rider = await riderAt(1);
+    const { order, offerId } = await offered(rider);
+    await decline(rider, offerId);
+    expect(await dispatch(order.id)).toEqual({ result: 'no_rider' });
+    await pool.query("UPDATE offers SET responded_at = now() - interval '2 minutes'");
+    expect(await dispatch(order.id)).toMatchObject({ result: 'offered' });
+  });
+
+  it('an accepted offer is given back in another way', async () => {
+    const rider = await riderAt(1);
+    const { offerId } = await offered(rider);
+    await accept(rider, offerId);
+    expect((await decline(rider, offerId)).body.error.code).toBe('OFFER_ACCEPTED');
+  });
+
+  it('going offline stops new offers and gives open ones to others', async () => {
+    const [near, far] = [await riderAt(1), await riderAt(2)];
+    const { order } = await offered(near);
+    expect((await call('POST', `/api/riders/${near.id}/offline`, { token: near.token })).status).toBe(204);
+    expect(await slotsUsed(near.id)).toBe(0);
+    expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: far.id });
+    const other = await makeOrder('READY');
+    expect(await dispatch(other.id)).toEqual({ result: 'offered', riderId: far.id });
+  });
+
+  it('riders who let 3 offers run out are asked last', async () => {
+    const endWaiting = () => pool.query("UPDATE orders SET status = 'CANCELLED' WHERE rider_id IS NULL");
+    const [silent, awake] = [await riderAt(0.5, { capacity: 5 }), await riderAt(2)];
+    for (let i = 0; i < 3; i++) {
+      const { offerId } = await offered(silent);
+      await setDeadline(offerId, -1);
+      await closeOffer(offerId);
+      await endWaiting();
+    }
+    expect(await dispatch((await makeOrder('READY')).id)).toEqual({ result: 'offered', riderId: awake.id });
+  });
+
+  it('riders who are not approved, or blocked, get nothing', async () => {
+    const [pending, blocked] = [await riderAt(1), await riderAt(1)];
+    await pool.query("UPDATE users SET status = 'pending' WHERE id = $1", [pending.id]);
+    await pool.query("UPDATE users SET status = 'blocked' WHERE id = $1", [blocked.id]);
+    expect(await dispatch((await makeOrder('READY')).id)).toEqual({ result: 'no_rider' });
+  });
+});
+
+describe('fairness and safety of the sweep', () => {
+  it("a new order doesn't take the rider an older one is waiting for", async () => {
+    const rider = await riderAt(1, { capacity: 1 });
+    const [old, fresh] = [await makeOrder('READY'), await makeOrder('READY')];
+    await readySince(old.id, 30);
+    expect(await dispatch(fresh.id)).toEqual({ result: 'done' }); // the sweep's turn
+    await sweep({ longWaits: false });
+    expect(await offersOf(rider)).toMatchObject([{ order_id: old.id }]);
+  });
+
+  it("one order that can't be handled doesn't stop the others", async () => {
+    const [bad, good] = [await makeOrder('READY', { offer: 'PENDING' }), await makeOrder('READY', { offer: 'PENDING' })];
+    await pool.query("UPDATE offers SET expires_at = now() - interval '1 minute' WHERE order_id = $1", [bad.id]); // handled first
+    await pool.query("UPDATE offers SET expires_at = now() - interval '5 seconds' WHERE order_id = $1", [good.id]);
+    // This rider's counter is wrong, so giving the slot back would make it negative, which Postgres refuses.
+    await pool.query('UPDATE riders SET slots_used = 0 WHERE id = $1', [bad.rider.id]);
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await sweep({ longWaits: false });
+    expect(logged).toHaveBeenCalled();
+    expect(await eventTypes(bad.id)).toEqual([]);
+    expect(await eventTypes(good.id)).toEqual(['OFFER_EXPIRED']);
+    await repairSlots(); // counts again, and then the next sweep can close it
+    await sweep({ longWaits: false });
+    expect(await eventTypes(bad.id)).toEqual(['OFFER_EXPIRED']);
+    vi.restoreAllMocks();
+  });
+
+  it('wrong slot counters are repaired and reported', async () => {
+    const [tooHigh, tooLow, right] = [await riderAt(1), await riderAt(1.1), await riderAt(9)];
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const order = await offered(tooHigh);
+    await pool.query('UPDATE riders SET slots_used = 2 WHERE id = $1', [tooHigh.id]);
+    await pool.query('UPDATE offers SET rider_id = $2 WHERE id = $1', [order.offerId, tooLow.id]);
+    await repairSlots();
+    expect([await slotsUsed(tooHigh.id), await slotsUsed(tooLow.id), await slotsUsed(right.id)]).toEqual([0, 1, 0]);
+    const { rows } = await pool.query("SELECT subject FROM problems WHERE kind = 'SLOTS_REPAIRED' ORDER BY subject");
+    expect(rows.map((r) => r.subject)).toEqual([tooHigh.id, tooLow.id].sort());
+    vi.restoreAllMocks();
+  });
+
+  it('gives up on orders that go nowhere, and owes the money back', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const [unpaid, cooking, waiting] = [await makeOrder('PLACED'), await makeOrder('ACCEPTED'), await makeOrder('READY', { offer: 'PENDING' })];
+    const fresh = [await makeOrder('PLACED'), await makeOrder('ACCEPTED'), await makeOrder('READY')];
+    const cake = await makeOrder('ACCEPTED'); // takes 3 hours, and is only now a little late
+    await pool.query("UPDATE orders SET accepted_at = now() - interval '4 hours', promised_at = now() - interval '20 minutes' WHERE id = $1", [cake.id]);
+    const carried = await makeOrder('READY', { offer: 'ACCEPTED' }); // has a rider: a person decides
+    await pool.query("UPDATE orders SET placed_at = now() - interval '61 minutes' WHERE id = $1", [unpaid.id]);
+    await pool.query("UPDATE orders SET accepted_at = now() - interval '181 minutes' WHERE id = $1", [cooking.id]);
+    await pool.query("UPDATE orders SET ready_at = now() - interval '121 minutes' WHERE id = ANY($1::uuid[])", [[waiting.id, carried.id]]);
+    await sweep({ longWaits: true });
+    const read = async (id: string) => (await pool.query('SELECT status, refund_owed, cancel_reason FROM orders WHERE id = $1', [id])).rows[0];
+    expect(await read(unpaid.id)).toEqual({ status: 'CANCELLED', refund_owed: 0, cancel_reason: 'It was not paid within an hour' });
+    expect(await read(cooking.id)).toMatchObject({ status: 'CANCELLED', refund_owed: 240 });
+    expect(await read(waiting.id)).toEqual({ status: 'CANCELLED', refund_owed: 240, cancel_reason: 'We found no rider' });
+    expect(await slotsUsed(waiting.rider.id)).toBe(0);
+    expect(await Promise.all(fresh.map(async (o) => (await read(o.id)).status))).toEqual(['PLACED', 'ACCEPTED', 'READY']);
+    expect([(await read(cake.id)).status, (await read(carried.id)).status]).toEqual(['ACCEPTED', 'READY']);
+    vi.restoreAllMocks();
+  });
+
+  it('puts an order that is half an hour over its promise on the list of problems, once', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const order = await makeOrder('PICKED_UP');
+    await pool.query("UPDATE orders SET promised_at = now() - interval '31 minutes' WHERE id = $1", [order.id]);
+    await sweep({ longWaits: true });
+    await sweep({ longWaits: true });
+    const { rows } = await pool.query('SELECT kind, order_id FROM problems');
+    expect(rows).toEqual([{ kind: 'ORDER_STUCK', order_id: order.id }]);
+    vi.restoreAllMocks();
+  });
+});
+
+describe('taking an order away from its rider', () => {
+  const unassign = (orderId: string, who: Actor) => call('POST', `/api/orders/${orderId}/unassign`, { token: who.token, body: { reason: 'Flat tyre' } });
+  async function carried() {
+    const rider = await riderAt(1);
+    const { order, offerId } = await offered(rider);
+    await accept(rider, offerId);
+    return { rider, order };
+  }
+  const pickUp = (orderId: string, rider: Actor) => call('POST', `/api/orders/${orderId}/status`, { token: rider.token, body: { status: 'PICKED_UP' } });
+
+  it('a rider gives it back before the pickup, and someone else gets it', async () => {
+    const { rider, order } = await carried();
+    const next = await riderAt(2);
+    const res = await unassign(order.id, rider);
+    expect(res.body).toMatchObject({ status: 'READY', rider_id: null, assigned_at: null });
+    expect(await slotsUsed(rider.id)).toBe(0);
+    expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: next.id });
+    expect((await call('GET', `/api/orders/${order.id}`, { token: rider.token })).status).toBe(403); // not theirs any more
+    await cancel(order.id, order.admin);
+    expect(await dispatch(order.id)).toEqual({ result: 'done' });
+  });
+
+  it('is never offered to the same rider again', async () => {
+    const { rider, order } = await carried();
+    await unassign(order.id, rider);
+    expect(await dispatch(order.id)).toEqual({ result: 'no_rider' });
+  });
+
+  it('after the pickup only an admin can, and can then also cancel it: no order is stuck for ever', async () => {
+    const { rider, order } = await carried();
+    await pickUp(order.id, rider);
+    expect((await unassign(order.id, rider)).status).toBe(409);
+    expect((await cancel(order.id, order.admin)).status).toBe(409); // the rule of the brief
+    const res = await unassign(order.id, order.admin);
+    expect(res.body).toMatchObject({ status: 'READY', rider_id: null, picked_up_at: null });
+    expect(await slotsUsed(rider.id)).toBe(0);
+    expect((await cancel(order.id, order.admin)).body).toMatchObject({ status: 'CANCELLED', refund_due: true, refund_owed: 240 });
+  });
+
+  it('nobody else can, and not without a rider', async () => {
+    const { order } = await carried();
+    for (const who of [order.customer, order.restaurant, await makeUser('rider')]) expect((await unassign(order.id, who)).status).toBe(403);
+    expect((await unassign((await makeOrder('READY')).id, order.admin)).body.error.code).toBe('NO_RIDER_TO_REMOVE');
+    expect((await unassign((await makeOrder('DELIVERED')).id, order.admin)).status).toBe(409);
   });
 });

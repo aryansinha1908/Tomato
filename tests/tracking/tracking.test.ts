@@ -186,9 +186,9 @@ describe('when things go wrong', () => {
     const s = await openStream(quick.url(path(order.id)), order.customer.token);
     const before = await s.next((e) => e.type === 'snapshot');
     vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(Date.now() + 90_000);
+    vi.setSystemTime(Date.now() + 300_000);
     const after = await s.next((e) => e.type === 'eta');
-    expect(Date.parse(after.eta_at!) - Date.parse(before.eta_at!)).toBeGreaterThan(80_000);
+    expect(Date.parse(after.eta_at!) - Date.parse(before.eta_at!)).toBeGreaterThan(300_000);
   });
 });
 
@@ -217,9 +217,98 @@ describe('reconnecting', () => {
 it('accepting an order sets the promised time once', async () => {
   const order = await makeOrder('PLACED', { paid: true });
   const accepted = (await move(order.id, order.restaurant.token, 'ACCEPTED')).body;
-  // 15 min prep + 5 min finding a rider + 2 min handover + 1.5 km at 25 km/h, with 30% extra for real roads
+  // 15 min prep + 2 min finding a rider up to 3 km away + 2 min handover + 4.5 km at 25 km/h, with 30% extra for real roads
   const minutes = (Date.parse(accepted.promised_at) - Date.parse(accepted.accepted_at)) / 60_000;
-  expect(minutes).toBeGreaterThan(26);
-  expect(minutes).toBeLessThan(28);
+  expect(minutes).toBeGreaterThan(32);
+  expect(minutes).toBeLessThan(34);
   expect((await move(order.id, order.restaurant.token, 'READY')).body.promised_at).toBe(accepted.promised_at);
+});
+
+describe('who may see where the rider is', () => {
+  /** Two orders on one rider: the second customer lives 5 km north of the first. */
+  async function twoOrders() {
+    const [mine, other] = [await makeOrder('PICKED_UP'), await makeOrder('PICKED_UP')];
+    await pool.query('UPDATE orders SET rider_id = $2, drop_lat = $3, drop_lng = $4 WHERE id = $1', [other.id, mine.rider.id, SHOP.lat + 5 / 111.195, SHOP.lng]);
+    return { mine, other };
+  }
+  const at = (km: number) => (e: { type: string; location: { lat: number } | null }) =>
+    e.type === 'location' && Math.abs(e.location!.lat - (SHOP.lat + km / 111.195)) < 1e-6;
+
+  it('not at the door of another customer', async () => {
+    const { mine, other } = await twoOrders();
+    await ping(mine.rider.id, 1);
+    const [customer, admin] = [await openStream(quick.url(path(mine.id)), mine.customer.token), await openStream(quick.url(path(mine.id)), mine.admin.token)];
+    await customer.next((e) => e.type === 'snapshot' && e.location !== null);
+    await admin.next((e) => e.type === 'snapshot');
+    await ping(mine.rider.id, 4.9); // 100 m from the other home
+    await admin.next(at(4.9));
+    await customer.next((e) => e.type === 'eta' && e.location === null); // still learns that it takes longer
+    await ping(mine.rider.id, 4);
+    await customer.next(at(4));
+    expect(customer.events.some(at(4.9))).toBe(false);
+
+    // Also not when they start watching at that moment, or right after that delivery.
+    await ping(mine.rider.id, 5);
+    await move(other.id, mine.rider.token, 'DELIVERED');
+    const late = await openStream(slow.url(path(mine.id)), mine.customer.token);
+    expect((await late.next((e) => e.type === 'snapshot'))).toMatchObject({ location: null, rider_online: true });
+  });
+
+  it('the restaurant only until the pickup', async () => {
+    const order = await makeOrder('READY', { offer: 'ACCEPTED' });
+    await ping(order.rider.id, 1);
+    const s = await openStream(slow.url(path(order.id)), order.restaurant.token);
+    expect((await s.next((e) => e.type === 'snapshot')).location).not.toBeNull();
+    await move(order.id, order.rider.token, 'PICKED_UP');
+    expect((await s.next((e) => e.status === 'PICKED_UP')).location).toBeNull();
+    await ping(order.rider.id, 0.5);
+    await move(order.id, order.rider.token, 'DELIVERED');
+    await s.ended();
+    expect(s.events.filter((e) => e.type === 'location')).toEqual([]);
+  });
+
+  it('not a rider who gave the order back', async () => {
+    const order = await makeOrder('READY', { offer: 'ACCEPTED' });
+    await ping(order.rider.id, 1);
+    const [rider, customer] = [await openStream(slow.url(path(order.id)), order.rider.token), await openStream(slow.url(path(order.id)), order.customer.token)];
+    await rider.next((e) => e.type === 'snapshot');
+    await customer.next((e) => e.type === 'snapshot');
+    await slow('POST', `${path(order.id).replace('track', 'unassign')}`, { token: order.rider.token });
+    await rider.ended();
+    expect(await customer.next((e) => e.type === 'status')).toMatchObject({ status: 'READY', rider_id: null, rider_online: false, location: null });
+    await ping(order.rider.id, 0.5);
+    await move(order.id, order.admin.token, 'CANCELLED');
+    await customer.ended();
+    expect(customer.types()).toEqual(['snapshot', 'READY', 'CANCELLED']); // nothing about the old rider
+  });
+});
+
+describe("a browser's EventSource, which can't send a header", () => {
+  const ticketFor = (orderId: string, token: string) => slow('POST', `${path(orderId)}/ticket`, { token });
+
+  it('gets in with a ticket for this order, and with nothing else', async () => {
+    const [order, other] = [await makeOrder('ACCEPTED'), await makeOrder('ACCEPTED')];
+    const { status, body } = await ticketFor(order.id, order.customer.token);
+    expect([status, body.expires_in]).toEqual([201, 3_600]);
+    const res = await fetch(slow.url(body.url), { signal: AbortSignal.timeout(2_000) });
+    expect(res.status).toBe(200);
+    await res.body!.cancel();
+    const withTicket = async (orderId: string, ticket: string) => (await slow('GET', `${path(orderId)}?ticket=${ticket}`)).status;
+    expect(await withTicket(other.id, body.ticket)).toBe(401);
+    expect(await withTicket(order.id, order.customer.token)).toBe(401); // a login in a URL ends up in logs
+    expect((await slow('GET', '/api/auth/me', { token: body.ticket })).status).toBe(401); // and a ticket is no login
+    expect((await ticketFor(order.id, other.customer.token)).status).toBe(403);
+  });
+});
+
+it('one user can only have 10 streams of an order open: the 11th ends the oldest', async () => {
+  const order = await makeOrder('ACCEPTED');
+  const watch = () => openStream(slow.url(path(order.id)), order.customer.token);
+  const oldest = await watch();
+  const others = await Promise.all(Array.from({ length: 9 }, watch));
+  await openStream(slow.url(path(order.id)), order.restaurant.token); // someone else, so it doesn't count
+  await watch();
+  await oldest.ended();
+  await move(order.id, order.restaurant.token, 'READY');
+  await Promise.all(others.map((stream) => stream.next((e) => e.status === 'READY'))); // these go on
 });

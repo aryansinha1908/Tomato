@@ -3,7 +3,7 @@ import { createApp } from '../../src/api/app.js';
 import { DEMO_PASSWORD, demoLoginsOff, demoLoginsOn } from '../../src/modules/eval/demo-logins.js';
 import { serve } from '../helpers/server.js';
 
-const call = serve(createApp({ evalHooks: false }));
+const call = serve(createApp({ evalHooks: true }));
 const login = (email: string) => call('POST', '/api/auth/login', { body: { email, password: DEMO_PASSWORD } });
 
 it('gives every role a login that can be switched off and on again', async () => {
@@ -23,10 +23,11 @@ it('gives every role a login that can be switched off and on again', async () =>
 
   await demoLoginsOff();
   for (const { email } of logins) expect((await login(email)).status).toBe(401);
+  expect((await call('GET', '/api/auth/me', { token: customer })).status).toBe(401); // also whoever is still logged in
 
   await demoLoginsOn(); // the same accounts again, not new ones
-  expect((await login(logins[0]!.email)).status).toBe(200);
-  expect((await call('GET', `/api/restaurants/${shop.id}/menu`, { token: customer })).body.items).toHaveLength(2);
+  const again = await login(logins[0]!.email);
+  expect((await call('GET', `/api/restaurants/${shop.id}/menu`, { token: again.body.token })).body.items).toHaveLength(2);
 });
 
 it('never turns an account someone else registered into a demo login', async () => {

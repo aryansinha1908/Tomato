@@ -10,7 +10,7 @@ const ask = createInterface({ input: process.stdin, output: process.stdout });
 try {
   const name = await ask.question('Name: ');
   const email = await ask.question('Email: ');
-  const password = await ask.question('Password (8+ characters, shown as you type): ');
+  const password = await ask.question('Password (12+ characters, shown as you type): ');
   const admin = await createAdmin(validate(newAdmin, { name, email, password }));
   console.log(`Created admin ${admin.email}`);
 } catch (err) {

@@ -2,10 +2,15 @@ import jwt from 'jsonwebtoken';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
+import { forgetAccess } from '../../src/modules/auth/access.js';
 import { createAdmin } from '../../src/modules/auth/auth.service.js';
+import { signToken } from '../../src/modules/auth/token.js';
+import { DEMO_PASSWORD, demoLoginsOn } from '../../src/modules/eval/demo-logins.js';
+import { makeOrder, makeUser } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
 
 const call = serve(createApp({ evalHooks: false }));
+const testMode = serve(createApp({ evalHooks: true }));
 
 let n = 0;
 const customer = (extra = {}) => ({
@@ -24,7 +29,7 @@ describe('register', () => {
     const body = customer();
     const res = await register(body);
     expect(res.status).toBe(201);
-    expect(res.body.user).toEqual({ id: expect.any(String), role: 'customer', name: 'Asha', email: body.email });
+    expect(res.body.user).toEqual({ id: expect.any(String), role: 'customer', name: 'Asha', email: body.email, status: 'active' });
     expect(JSON.stringify(res.body)).not.toContain('password');
     const me = await call('GET', '/api/auth/me', { token: res.body.token });
     expect(me.body.user).toEqual(res.body.user);
@@ -119,4 +124,115 @@ describe('tokens', () => {
     const forged = [head, part({ sub: body.user.id, role: 'admin' }), signature].join('.');
     expect((await call('GET', '/api/auth/me', { token: forged })).status).toBe(401);
   });
+});
+
+describe('ending a login', () => {
+  const me = (token: string) => call('GET', '/api/auth/me', { token });
+  const signUp = async (extra = {}) => {
+    const body = customer(extra);
+    return { ...(await register(body)).body, email: body.email, password: body.password } as { user: { id: string; status: string }; token: string; email: string; password: string };
+  };
+
+  it('a token lasts 24 hours', async () => {
+    const { iat, exp } = jwt.decode((await signUp()).token) as { iat: number; exp: number };
+    expect(exp - iat).toBe(24 * 60 * 60);
+  });
+
+  it('logging out ends every token of the account, on all devices', async () => {
+    const [mine, other] = [await signUp(), await signUp()];
+    const phone = (await login(mine.email, mine.password)).body.token;
+    expect((await me(phone)).status).toBe(200);
+    expect((await call('POST', '/api/auth/logout', { token: mine.token })).status).toBe(204);
+    expect([(await me(mine.token)).status, (await me(phone)).status, (await me(other.token)).status]).toEqual([401, 401, 200]);
+    expect((await me((await login(mine.email, mine.password)).body.token)).status).toBe(200);
+  });
+
+  it('a login made through another process works at once', async () => {
+    const { user, token } = await signUp();
+    expect((await me(token)).status).toBe(200); // this process now remembers version 0
+    await pool.query('UPDATE users SET token_version = 1 WHERE id = $1', [user.id]);
+    expect((await me(signToken({ id: user.id, role: 'customer', token_version: 1 }))).status).toBe(200);
+    expect((await me(token)).status).toBe(401);
+  });
+
+  it('a new password needs the old one, and ends the old logins', async () => {
+    const { token, email, password } = await signUp();
+    const change = (body: object) => call('POST', '/api/auth/password', { token, body });
+    expect((await change({ current: 'a guess', new: 'battery staple' })).status).toBe(401);
+    expect((await change({ current: password, new: 'password123' })).status).toBe(400);
+    const res = await change({ current: password, new: 'battery staple' });
+    expect(res.status).toBe(200);
+    expect([(await me(token)).status, (await me(res.body.token)).status]).toEqual([401, 200]);
+    expect([(await login(email, password)).status, (await login(email, 'battery staple')).status]).toEqual([401, 200]);
+  });
+
+  it.each(['password', 'Password1', '12345678', 'aaaaaaaaaa', 'qwerty123'])('refuses the password everyone tries first: %s', async (password) => {
+    expect((await register(customer({ password }))).status).toBe(400);
+  });
+
+  it('a blocked account stops working, also with an old token', async () => {
+    const { user, token } = await signUp();
+    await pool.query("UPDATE users SET status = 'blocked' WHERE id = $1", [user.id]);
+    forgetAccess(user.id); // what blocking does. Other processes notice within 30 seconds
+    expect((await me(token)).body.error.code).toBe('ACCOUNT_BLOCKED');
+  });
+
+  it('riders and restaurants wait for approval, except in test mode', async () => {
+    const shop = { role: 'restaurant', lat: 12.97, lng: 77.59 };
+    expect((await signUp({ role: 'rider' })).user.status).toBe('pending');
+    expect((await signUp(shop)).user.status).toBe('pending');
+    expect((await signUp()).user.status).toBe('active');
+    expect((await testMode('POST', '/api/auth/register', { body: customer(shop) })).body.user.status).toBe('active');
+  });
+
+  it('an account made in test mode ends with it', async () => {
+    const { token } = (await testMode('POST', '/api/auth/register', { body: customer() })).body;
+    expect((await testMode('GET', '/api/auth/me', { token })).status).toBe(200);
+    expect((await me(token)).status).toBe(401);
+  });
+});
+
+describe('deleting an account', () => {
+  it('removes who they are and where they live, and keeps the orders', async () => {
+    const order = await makeOrder('DELIVERED');
+    await pool.query("UPDATE users SET email = 'gone@example.com' WHERE id = $1", [order.customer.id]);
+    await pool.query("UPDATE orders SET drop_lat = 12.9812, notes = 'Ring twice' WHERE id = $1", [order.id]);
+    expect((await call('DELETE', '/api/auth/me', { token: order.customer.token })).status).toBe(204);
+    const { rows } = await pool.query('SELECT u.name, u.email, o.drop_lat, o.notes, o.total FROM users u JOIN orders o ON o.customer_id = u.id WHERE o.id = $1', [order.id]);
+    expect(rows).toEqual([{ name: 'Deleted account', email: null, drop_lat: 12.98, notes: null, total: 240 }]);
+    expect((await call('GET', '/api/auth/me', { token: order.customer.token })).status).toBe(401);
+  });
+
+  it('not while something is going on, or money is owed', async () => {
+    const [cooking, refund] = [await makeOrder('ACCEPTED'), await makeOrder('CANCELLED')];
+    for (const who of [cooking.customer, cooking.restaurant, refund.customer]) {
+      expect((await call('DELETE', '/api/auth/me', { token: who.token })).body.error.code).toBe('ACCOUNT_BUSY');
+    }
+  });
+});
+
+it('the public demo logins cannot be spoiled by one visitor', async () => {
+  await demoLoginsOn();
+  const token = async (role: string) =>
+    (await testMode('POST', '/api/auth/login', { body: { email: `demo.${role}@example.com`, password: DEMO_PASSWORD } })).body;
+  const [shop, admin] = [await token('restaurant'), await token('admin')];
+  const refused = async (method: string, path: string, body?: object, who = shop.token) =>
+    expect((await testMode(method, path, { token: who, body })).body.error?.code, path).toBe('SHARED_ACCOUNT');
+  await refused('POST', '/api/auth/logout');
+  await refused('DELETE', '/api/auth/me');
+  await refused('POST', '/api/auth/password', { current: DEMO_PASSWORD, new: 'mine now, haha' });
+  await refused('PATCH', `/api/restaurants/${shop.user.id}`, { accepting_orders: false });
+  const victim = await makeUser('customer');
+  await refused('POST', `/api/ops/users/${victim.id}/status`, { status: 'blocked' }, admin.token);
+
+  // They may approve someone new, but not let a blocked account in again, and they see no emails.
+  const set = async (status: string) => (await pool.query('UPDATE users SET status = $2 WHERE id = $1', [victim.id, status]), forgetAccess(victim.id));
+  await set('blocked');
+  await refused('POST', `/api/ops/users/${victim.id}/status`, { status: 'active' }, admin.token);
+  await set('pending');
+  expect((await testMode('POST', `/api/ops/users/${victim.id}/status`, { token: admin.token, body: { status: 'active' } })).status).toBe(200);
+  const find = async (who: string, q: string) => (await testMode('GET', `/api/ops/users?q=${q}`, { token: who })).body.users;
+  expect(await find(admin.token, 'Demo%20Rider')).toMatchObject([{ name: 'Demo Rider', email: null }]);
+  expect(await find(admin.token, 'demo.rider@')).toEqual([]);
+  expect(await find((await makeUser('admin')).token, 'demo.rider@')).toMatchObject([{ email: 'demo.rider@example.com' }]);
 });

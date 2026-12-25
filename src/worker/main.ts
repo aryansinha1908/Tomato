@@ -4,11 +4,13 @@ import { blockingRedis, redis } from '../infra/redis.js';
 import { onShutdown } from '../infra/shutdown.js';
 import { QUEUE, type Jobs } from '../modules/dispatch/dispatch.queue.js';
 import { dispatch, expire } from '../modules/dispatch/dispatch.service.js';
+import { announceOrderChanges } from '../modules/tracking/tracking.channel.js';
 import { startSweeper } from './sweeper.js';
 
 // Background process, separate from the API: finds riders for READY orders.
 await Promise.all([pool.query('SELECT 1'), redis.ping()]);
 
+announceOrderChanges(); // the sweep cancels orders that go nowhere, and open live views should show it
 const sweeper = startSweeper();
 const connection = blockingRedis();
 const worker = new Worker(

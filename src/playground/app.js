@@ -21,7 +21,7 @@ const PING_EVERY_MS = 10_000; // when standing still. Riders count as offline af
 const saved = JSON.parse(localStorage.getItem('tomato-playground') ?? '{}');
 let city = saved.city ?? null; // { customer, restaurants, riders }, each with id, name and token
 let centre = saved.centre ?? { lat: 15.335, lng: 76.46 }; // the middle of the map. Older saved cities are all here
-let secret = saved.secret ?? 'whsec_aiopen_r2_test'; // the public test value from .env.example
+let secret = 'whsec_aiopen_r2_test'; // the public test value. Another one is forgotten when the page closes
 let selected = saved.selected ?? null; // the order on the ticket
 const FIRST_DROP = { x: 900, y: 900 };
 let drop = saved.drop ?? toPlace(FIRST_DROP); // where the next order goes
@@ -32,7 +32,7 @@ let offers = []; // { offer_id, order_id, rider, since }
 let admin = null; // token. Kept in memory only
 let blocked = false; // the server refuses our logins
 
-const save = () => localStorage.setItem('tomato-playground', JSON.stringify({ city, centre, secret, selected, drop }));
+const save = () => localStorage.setItem('tomato-playground', JSON.stringify({ city, centre, selected, drop }));
 const isOver = (order) => order.status === 'DELIVERED' || order.status === 'CANCELLED';
 const short = (id) => id.slice(0, 4);
 const restaurantOf = (order) => city.restaurants.find((r) => r.id === order.restaurant_id);
@@ -269,6 +269,7 @@ async function follow(id) {
   stream?.abort();
   const mine = (stream = new AbortController());
   while (!mine.signal.aborted) {
+    if (document.hidden) return; // starts again when someone looks (see visibilitychange)
     try {
       const res = await fetch(`/api/orders/${id}/track`, { headers: { authorization: `Bearer ${city.customer.token}` }, signal: mine.signal });
       if (res.status !== 200) return;
@@ -293,6 +294,12 @@ async function follow(id) {
     await sleep(1_000);
   }
 }
+
+// An open stream keeps the free database awake, so a forgotten tab closes it.
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) stream?.abort();
+  else if (city && selected) follow(selected);
+});
 
 // ---------- riders ----------
 
@@ -329,6 +336,14 @@ async function moveRider(rider) {
 
 const accept = (offer) =>
   call(offer.rider.name, 'POST', `/api/riders/${offer.rider.id}/offers/${offer.offer_id}/accept`, { token: offer.rider.token });
+
+const decline = (offer) =>
+  call(offer.rider.name, 'POST', `/api/riders/${offer.rider.id}/offers/${offer.offer_id}/decline`, { token: offer.rider.token });
+const giveBack = (rider, order) =>
+  call(rider.name, 'POST', `/api/orders/${order.id}/unassign`, { token: rider.token, body: { reason: 'Flat tyre' } });
+const report = (order) =>
+  call('Asha', 'POST', `/api/orders/${order.id}/report`, { token: city.customer.token, body: { message: 'Something is wrong with this order' } })
+    .then((res) => (res.ok && setTimeout(() => notify('Reported. Admins see it under Operations.', true)), res));
 
 async function loadOffers() {
   const waiting = orders.some((o) => o.status === 'READY' && !o.rider_id);
@@ -442,13 +457,14 @@ function nextActions(order) {
       if (rider) {
         return actions(rider.name,
           button('rider', 'Pick up', () => setStatus(rider, order, 'PICKED_UP')),
-          button('quiet', 'Drive to the restaurant', async () => void (rider.driving = true)));
+          button('quiet', 'Drive to the restaurant', async () => void (rider.driving = true)),
+          button('quiet', 'Give it back', () => giveBack(rider, order)));
       }
       const open = offers.filter((o) => o.order_id === order.id);
       if (open.length) {
         return [
-          ...open.map((offer) => actions(offer.rider.name, button('rider', 'Accept offer', () => accept(offer)))),
-          h('p', { className: 'hint', textContent: 'Do nothing for 30 seconds and the order goes to another rider.' }),
+          ...open.map((offer) => actions(offer.rider.name, button('rider', 'Accept offer', () => accept(offer)), button('quiet', 'Decline', () => decline(offer)))),
+          h('p', { className: 'hint', textContent: 'Decline, or do nothing for 30 seconds, and the order goes to another rider.' }),
         ];
       }
       const waited = (Date.now() - Date.parse(order.ready_at)) / 1000;
@@ -461,7 +477,11 @@ function nextActions(order) {
         button('rider', 'Deliver', () => setStatus(rider, order, 'DELIVERED')),
         button('quiet', 'Drive to the customer', async () => void (rider.driving = true)));
     default:
-      return order.refund_due && h('p', { className: 'hint', textContent: 'It was paid, so a refund is due.' });
+      return [
+        order.cancel_reason && h('p', { className: 'hint', textContent: `Reason: ${order.cancel_reason}` }),
+        order.refund_due && h('p', { className: 'hint', textContent: `It was paid, so ₹${order.refund_owed} must go back.` }),
+        order.status === 'DELIVERED' && actions('Asha', button('quiet', 'Report a problem', () => report(order))),
+      ];
   }
 }
 
@@ -527,20 +547,27 @@ function draw() {
           h('button', { textContent: chosenRider === r.id ? 'Stop moving' : 'Move', onclick: () => ((chosenRider = chosenRider === r.id ? null : r.id), draw()) }),
           h('button', {
             textContent: r.online ? 'Go offline' : 'Go online',
-            title: 'Offline means no more pings. The server notices after 60 seconds.',
-            onclick: () => (Object.assign(r, { online: !r.online, pinged: 0 }), draw()),
+            title: 'Offline riders get no offers. One who just stops sending pings counts as offline after 60 seconds.',
+            onclick: () => {
+              if (r.online) call(r.name, 'POST', `/api/riders/${r.id}/offline`, { token: r.token });
+              Object.assign(r, { online: !r.online, pinged: 0 });
+              draw();
+            },
           })))));
 }
 
 // ---------- operations ----------
 
 async function loadOps() {
-  const [late, riders] = await Promise.all(
-    ['/api/ops/late-orders', '/api/riders'].map((path) => call('Admin', 'GET', path, { token: admin, quiet: true })));
-  if (!late.ok || !riders.ok) return late.error ?? riders.error;
+  const [late, riders, open] = await Promise.all(
+    ['/api/ops/late-orders', '/api/riders', '/api/ops/problems?limit=10'].map((path) => call('Admin', 'GET', path, { token: admin, quiet: true })));
+  if (!late.ok || !riders.ok || !open.ok) return late.error ?? riders.error ?? open.error;
   const online = riders.body.riders.filter((r) => r.online);
   const table = (heads, rows) => h('table', {}, h('tr', {}, heads.map((t) => h('th', { textContent: t }))), rows.map((row) => h('tr', {}, row.map((t) => h('td', { textContent: t })))));
-  render('ops', [late.body, online], () => [
+  render('ops', [late.body, online, open.body], () => [
+    open.body.problems.length
+      ? table(['Problem', 'About', 'Since'], open.body.problems.map((p) => [p.kind.toLowerCase().replaceAll('_', ' '), p.order_id ? short(p.order_id) : p.subject, clock(p.created_at)]))
+      : h('p', { className: 'hint', textContent: 'No open problems.' }),
     late.body.orders.length
       ? table(['Late order', 'Status', 'Late by', 'Why'], late.body.orders.slice(0, 20).map((o) => [short(o.order_id), statusText[o.status], `${Math.round(o.late_seconds / 60)} min`, o.explanation]))
       : h('p', { className: 'hint', textContent: 'No late orders.' }),
@@ -583,7 +610,7 @@ $('map').onclick = (e) => {
   draw();
 };
 $('secret').value = secret;
-$('secret').onchange = (e) => ((secret = e.target.value.trim()), save());
+$('secret').onchange = (e) => (secret = e.target.value.trim());
 $('first-city').onclick = $('new-city').onclick = (e) => startCity(e.currentTarget);
 $('restaurant').onchange = showMenu;
 $('order-form').onsubmit = (e) => (e.preventDefault(), act(e.submitter ?? $('order-form').querySelector('button'), () => placeOrder(1)));
@@ -597,7 +624,7 @@ $('ask').onsubmit = (e) => {
     $('answer').hidden = false;
     $('answer').replaceChildren(
       h('p', { textContent: answer }),
-      h('p', { className: 'hint', textContent: `Worded by ${source === 'ai' ? 'the AI' : 'our template'}. Delay reason: ${delay_reason ?? 'none'}` }));
+      h('p', { className: 'hint', textContent: `${source === 'ai' ? 'The AI chose these sentences' : 'Answered without AI'}. Delay reason: ${delay_reason ?? 'none'}` }));
   });
 };
 

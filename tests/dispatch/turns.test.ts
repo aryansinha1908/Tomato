@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
 import { redis } from '../../src/infra/redis.js';
-import { workerIsSweeping } from '../../src/modules/dispatch/sweep.turns.js';
+import { sweepOnce, workerIsSweeping } from '../../src/modules/dispatch/sweep.turns.js';
 import { startSweeper } from '../../src/worker/sweeper.js';
 import { expectConsistent, reset, riderAt } from '../helpers/dispatch.js';
 import { type Actor, eventTypes, makeOrder } from '../helpers/fixtures.js';
@@ -34,6 +34,13 @@ it('the worker rests after a quiet time, and a job wakes it', async () => {
     const first = await forgottenOrder();
     await expect.poll(() => eventTypes(first.id), { interval: 20 }).toEqual(['OFFER_SENT']);
     expect(await redis.get('sweep:by')).toBe('worker');
+
+    await sleep(700);
+    const working = vi.spyOn(pool, 'query');
+    await sleep(100);
+    expect(working, 'it stays awake while an order still needs a rider').toHaveBeenCalled();
+    working.mockRestore();
+    await call('POST', `/api/orders/${first.id}/status`, { token: first.admin.token, body: { status: 'CANCELLED' } });
 
     await sleep(700);
     const queries = vi.spyOn(pool, 'query');
@@ -82,4 +89,13 @@ describe('when no worker is sweeping', () => {
     expect((await ask(rider)).status).toBe(200);
     await expect.poll(() => logged.mock.calls.flat()).toContain('Redis is down');
   });
+});
+
+it('the sweep also drops the positions of riders who went silent', async () => {
+  const rider = await riderAt(1);
+  expect(await redis.zscore('riders:geo', rider.id)).not.toBeNull();
+  const later = Date.now() + 61_000;
+  vi.spyOn(Date, 'now').mockReturnValue(later);
+  await sweepOnce();
+  expect(await redis.zscore('riders:geo', rider.id)).toBeNull();
 });

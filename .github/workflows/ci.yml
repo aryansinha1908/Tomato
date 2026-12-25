@@ -1,0 +1,24 @@
+# Type check and all tests for every push and pull request.
+name: CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04 # a fixed one, so that a new image can't break the tests
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      # The tests start their own Redis. Installing it is much faster than building it.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends redis-server
+      - run: npm test
+        env:
+          REDISMS_SYSTEM_BINARY: /usr/bin/redis-server

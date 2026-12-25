@@ -6,11 +6,11 @@ const minutesAgo = (m: number) => new Date(now - m * 60_000);
 const north = (km: number) => ({ lat: 12.97 + km / 111.195, lng: 77.59 });
 // The customer is 2 km from the restaurant: 2 km × 1.3 ÷ 25 km/h = 374 s.
 const trip = (over: Partial<Trip> = {}): Trip => ({
-  status: 'ACCEPTED', accepted_at: minutesAgo(0), prep_minutes: 15, pickup: north(0), drop: north(2), ...over,
+  status: 'ACCEPTED', accepted_at: minutesAgo(0), ready_at: null, assigned_at: null, picked_up_at: null, prep_minutes: 15, pickup: north(0), drop: north(2), ...over,
 });
 const RIDE = 374;
 const HANDOVER = 120;
-const FIND = 300;
+const FIND = 120 + 562; // 2 minutes to find a rider, who may be 3 km away
 const near = (seconds: number | null, expected: number) => expect(Math.abs(seconds! - expected)).toBeLessThan(2);
 
 it('measures distance', () => {
@@ -24,8 +24,18 @@ describe('time left', () => {
     near(secondsLeft(trip(), null, now), 900 + FIND + RIDE + HANDOVER);
     near(secondsLeft(trip({ accepted_at: minutesAgo(10) }), null, now), 300 + FIND + RIDE + HANDOVER);
   });
-  it('a late kitchen never makes the food ready in the past', () => {
-    near(secondsLeft(trip({ accepted_at: minutesAgo(60) }), null, now), 60 + FIND + RIDE + HANDOVER);
+  it('once a stage is over its plan, it is expected to take as long again as it is late', () => {
+    const REST = FIND + RIDE + HANDOVER;
+    near(secondsLeft(trip({ accepted_at: minutesAgo(15) }), null, now), 60 + REST);
+    near(secondsLeft(trip({ accepted_at: minutesAgo(60) }), null, now), 45 * 60 + REST);
+    // Without a rider for two days, it isn't "about 12 minutes".
+    near(secondsLeft(trip({ status: 'READY', ready_at: minutesAgo(2880) }), null, now), (2880 - 2) * 60 + 562 + RIDE + HANDOVER);
+  });
+  it('a silent rider doesn\'t send the food back to the restaurant', () => {
+    const riding = trip({ status: 'PICKED_UP', picked_up_at: minutesAgo(5) });
+    near(secondsLeft(riding, null, now), RIDE + HANDOVER - 300);
+    const coming = trip({ status: 'READY', ready_at: minutesAgo(8), assigned_at: minutesAgo(4) });
+    near(secondsLeft(coming, null, now), 562 - 240 + RIDE + HANDOVER);
   });
   it('before payment, the whole prep time is ahead', () => {
     near(secondsLeft(trip({ status: 'PLACED', accepted_at: null }), null, now), 900 + FIND + RIDE + HANDOVER);

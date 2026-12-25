@@ -1,6 +1,6 @@
 import { pool } from '../../infra/postgres.js';
 import type { RiderStatus } from './location.schema.js';
-import { ONLINE_MS, recentlySeen } from './location.store.js';
+import { ONLINE_MS, recentlySeen, whereabouts } from './location.store.js';
 
 /** For ops: the 100 riders heard from most recently. Presence from Redis, the rest from Postgres. */
 export async function listRiders(): Promise<RiderStatus[]> {
@@ -11,9 +11,16 @@ export async function listRiders(): Promise<RiderStatus[]> {
     [seen.map((s) => s.id)],
   );
   const byId = new Map(rows.map((r) => [r.id, r]));
+  const places = await whereabouts(seen.map((s) => s.id));
   return seen.flatMap(({ id, seenAt }) => {
     const rider = byId.get(id);
     if (!rider) return [];
-    return [{ ...rider, online: seenAt > Date.now() - ONLINE_MS, last_seen: new Date(seenAt).toISOString() }];
+    const place = places.get(id)?.position;
+    return [{
+      ...rider,
+      online: seenAt > Date.now() - ONLINE_MS,
+      last_seen: new Date(seenAt).toISOString(),
+      location: place ? { lat: place.lat, lng: place.lng } : null,
+    }];
   });
 }

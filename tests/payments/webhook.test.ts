@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
 import { onOrderChange, type OrderChange } from '../../src/modules/orders/order.events.js';
@@ -166,7 +166,7 @@ describe('signed, but not usable', () => {
   });
 
   it('an event type we do not handle: 200, ignored', async () => {
-    const res = await send(JSON.stringify({ id: 'evt_x', type: 'payment.failed', data: { anything: true } }));
+    const res = await send(JSON.stringify({ id: 'evt_x', type: 'payment.refund_requested', data: { anything: true } }));
     expect(res.status).toBe(200);
     expect(res.body.result).toBe('ignored');
   });
@@ -219,4 +219,62 @@ describe('payment and cancellation', () => {
       }
     }
   });
+});
+
+describe('money that went wrong is never forgotten', () => {
+  const problemsOf = async (subject: string) =>
+    (await pool.query('SELECT kind, order_id, data FROM problems WHERE subject = $1', [subject])).rows;
+  beforeEach(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => void vi.restoreAllMocks());
+
+  it('a wrong amount is refused, and a person can see it. Once, however often it is sent', async () => {
+    const order = await makeOrder('PLACED');
+    const id = `evt_${randomUUID()}`;
+    for (let i = 0; i < 3; i++) expect((await send(paidEvent(order.id, { id, amount: 1 }))).status).toBe(422);
+    const found = await problemsOf(id);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({ kind: 'PAYMENT_REFUSED', order_id: order.id, data: { event: { data: { amount: 1 } } } });
+    expect(console.error).toHaveBeenCalledWith('ALERT:', expect.stringContaining(id));
+  });
+
+  it('a payment for an order nobody knows', async () => {
+    const id = `evt_${randomUUID()}`;
+    expect((await send(paidEvent(randomUUID(), { id }))).status).toBe(404);
+    expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_REFUSED', order_id: null }]);
+  });
+
+  it('an amount no database column can hold is a 400, not a crash', async () => {
+    const order = await makeOrder('PLACED');
+    const id = `evt_${randomUUID()}`;
+    expect((await send(paidEvent(order.id, { id, amount: 3_000_000_000 }))).status).toBe(400);
+    expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_REFUSED', order_id: order.id }]);
+  });
+
+  it('a failed payment', async () => {
+    const order = await makeOrder('PLACED');
+    const id = `evt_${randomUUID()}`;
+    const res = await send(JSON.stringify({ id, type: 'payment.failed', data: { order_id: order.id, amount: TOTAL } }));
+    expect([res.status, res.body.result]).toEqual([200, 'failed']);
+    expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_FAILED', order_id: order.id }]);
+    expect(await read(order.id)).toEqual(untouched);
+  });
+
+  it('a second payment is owed back, although the order goes on', async () => {
+    const order = await makeOrder('PLACED');
+    await send(paidEvent(order.id));
+    const id = `evt_${randomUUID()}`;
+    expect((await send(paidEvent(order.id, { id }))).body.result).toBe('already_paid');
+    expect((await send(paidEvent(order.id, { id }))).body.result).toBe('duplicate'); // and not owed twice
+    const { body } = await call('GET', `/api/orders/${order.id}`, { token: order.customer.token });
+    expect(body).toMatchObject({ status: 'ACCEPTED', refund_due: true, refund_owed: TOTAL });
+    expect(await problemsOf(id)).toMatchObject([{ kind: 'EXTRA_PAYMENT', order_id: order.id }]);
+  });
+});
+
+it('while the secret is being replaced, one valid signature of two is enough', async () => {
+  const order = await makeOrder('PLACED');
+  const raw = paidEvent(order.id);
+  const [t, good] = sign(secret, Buffer.from(raw)).split(',');
+  expect((await send(raw, `${t},v1=${'0'.repeat(64)}`)).status).toBe(401);
+  expect((await send(raw, `${t},v1=${'0'.repeat(64)},${good}`)).body.result).toBe('accepted');
 });

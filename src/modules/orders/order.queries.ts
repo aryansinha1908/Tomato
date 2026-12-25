@@ -1,5 +1,7 @@
 import type pg from 'pg';
+import type { AuthUser } from '../auth/token.js';
 import type { OrderStatus } from './order.schema.js';
+import { area } from './privacy.js';
 
 // Small SQL pieces shared by orders, payments and dispatch.
 // Lock in this order everywhere: order, then offer, then rider. Then two transactions
@@ -27,6 +29,10 @@ export type OrderRow = {
   picked_up_at: Date | null;
   delivered_at: Date | null;
   cancelled_at: Date | null;
+  notes: string | null;
+  cancel_reason: string | null;
+  refund_owed: number;
+  refunded: number;
 };
 
 export type ItemRow = { menu_item_id: string | null; name: string; unit_price: number; qty: number };
@@ -68,26 +74,50 @@ export async function loadItems(db: Db, orderIds: string[]): Promise<Map<string,
   return byOrder;
 }
 
-/** The order as the API shows it. Internal columns such as the idempotency key stay hidden. */
-export function toView(o: OrderRow, items: ItemRow[]) {
-  return {
-    id: o.id,
-    status: o.status,
-    total: o.total,
-    customer_id: o.customer_id,
-    restaurant_id: o.restaurant_id,
-    rider_id: o.rider_id,
-    drop: { lat: o.drop_lat, lng: o.drop_lng },
-    items,
-    refund_due: o.status === 'CANCELLED' && o.paid_at !== null,
-    promised_at: o.promised_at,
-    placed_at: o.placed_at,
-    paid_at: o.paid_at,
-    accepted_at: o.accepted_at,
-    ready_at: o.ready_at,
-    assigned_at: o.assigned_at,
-    picked_up_at: o.picked_up_at,
-    delivered_at: o.delivered_at,
-    cancelled_at: o.cancelled_at,
-  };
+/**
+ * Orders as this user may see them. The exact address and the notes are for the people who need them:
+ * the customer, admins, and the assigned rider until the order is over. Everyone else sees the area.
+ * Internal columns such as the idempotency key stay hidden.
+ */
+export async function viewOrders(db: Db, orders: OrderRow[], user: AuthUser) {
+  const items = await loadItems(db, orders.map((o) => o.id));
+  const { rows } = await db.query<{ id: string; name: string; lat: number; lng: number }>(
+    'SELECT r.id, u.name, r.lat, r.lng FROM restaurants r JOIN users u ON u.id = r.id WHERE r.id = ANY($1::uuid[])',
+    [[...new Set(orders.map((o) => o.restaurant_id))]],
+  );
+  const shops = new Map(rows.map(({ id, ...shop }) => [id, shop]));
+
+  return orders.map((o) => {
+    const carriesIt = o.rider_id === user.id && (o.status === 'READY' || o.status === 'PICKED_UP');
+    const seesAll = user.role === 'admin' || o.customer_id === user.id || carriesIt;
+    const drop = { lat: o.drop_lat, lng: o.drop_lng };
+    return {
+      id: o.id,
+      status: o.status,
+      total: o.total,
+      customer_id: o.customer_id,
+      restaurant_id: o.restaurant_id,
+      rider_id: o.rider_id,
+      pickup: shops.get(o.restaurant_id)!,
+      drop: seesAll ? drop : area(drop),
+      items: items.get(o.id)!,
+      notes: seesAll || user.role === 'restaurant' ? o.notes : null,
+      cancel_reason: o.cancel_reason,
+      refund_due: o.refund_owed > 0,
+      refund_owed: o.refund_owed,
+      refunded: o.refunded,
+      promised_at: o.promised_at,
+      placed_at: o.placed_at,
+      paid_at: o.paid_at,
+      accepted_at: o.accepted_at,
+      ready_at: o.ready_at,
+      assigned_at: o.assigned_at,
+      picked_up_at: o.picked_up_at,
+      delivered_at: o.delivered_at,
+      cancelled_at: o.cancelled_at,
+    };
+  });
 }
+
+export const viewOrder = async (db: Db, order: OrderRow, user: AuthUser) =>
+  (await viewOrders(db, [order], user))[0]!;

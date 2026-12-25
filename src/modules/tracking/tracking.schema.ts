@@ -11,8 +11,17 @@ export const trackEvent = z.object({
   status: orderStatus,
   rider_id: id.nullable(),
   rider_online: z.boolean().meta({ description: 'False if there is no rider, or no ping for 60 seconds' }),
-  location: z.object({ lat: z.number(), lng: z.number(), at: z.iso.datetime() }).nullable(),
+  location: z.object({ lat: z.number(), lng: z.number(), at: z.iso.datetime() }).nullable().meta({
+    description:
+      'null if we may not show it: near the home of another customer of this rider, and for the restaurant once the food is picked up',
+  }),
   eta_seconds: z.number().int().nullable().meta({ description: 'null once delivered or cancelled' }),
   eta_at: z.iso.datetime().nullable(),
 });
 export type TrackEvent = z.infer<typeof trackEvent>;
+
+export const ticket = z.object({
+  ticket: z.string(),
+  url: z.string().meta({ description: 'Give this to `new EventSource(url)`' }),
+  expires_in: z.number().int().meta({ description: 'Seconds' }),
+});

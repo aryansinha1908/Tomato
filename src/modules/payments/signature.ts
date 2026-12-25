@@ -16,15 +16,17 @@ export function sign(secret: string, rawBody: Buffer, t = Math.floor(Date.now() 
 
 /** 401 unless the provider signed exactly these bytes within the last 5 minutes. */
 export function verifySignature(secret: string, header: string | undefined, rawBody: Buffer): void {
-  const parts = new Map((header ?? '').split(',').map((p) => p.trim().split('=', 2) as [string, string]));
-  const t = parts.get('t') ?? '';
-  const v1 = parts.get('v1') ?? '';
+  const parts = (header ?? '').split(',', 10).map((p) => p.trim().split('=', 2) as [string, string | undefined]);
+  const t = parts.find(([name]) => name === 't')?.[1] ?? '';
+  // While a secret is being replaced, providers sign with the old and the new one. One valid one is enough.
   // A SHA-256 is always 64 hex characters. timingSafeEqual throws if the lengths differ.
-  if (!/^\d{1,12}$/.test(t) || !/^[0-9a-f]{64}$/i.test(v1)) {
+  const hashes = parts.flatMap(([name, value = '']) => (name === 'v1' && /^[0-9a-f]{64}$/i.test(value) ? [value] : []));
+  if (!/^\d{1,12}$/.test(t) || !hashes.length) {
     throw new ApiError(401, 'INVALID_SIGNATURE', 'Send X-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256>');
   }
   // === stops at the first wrong character, so its timing reveals how much of a guess was right.
-  if (!timingSafeEqual(hmac(secret, t, rawBody), Buffer.from(v1, 'hex'))) {
+  const expected = hmac(secret, t, rawBody);
+  if (!hashes.some((v1) => timingSafeEqual(expected, Buffer.from(v1, 'hex')))) {
     throw new ApiError(401, 'INVALID_SIGNATURE', 'The signature does not match the body');
   }
   // t is part of what was signed, so an attacker can't make an old message look new.

@@ -23,9 +23,10 @@ export function supportRoutes({ askModel = configured, timeoutMs = 8_000 }: Supp
   });
 
   router.get('/api/ops/late-orders', requireAuth, requireRole('admin'), async (_req, res) => {
-    const late = await lateOrders();
+    const { orders, truncated } = await lateOrders();
     res.json({
-      orders: late.map((o) => ({
+      truncated,
+      orders: orders.map((o) => ({
         order_id: o.id,
         status: o.facts.status,
         late_seconds: o.lateSeconds,

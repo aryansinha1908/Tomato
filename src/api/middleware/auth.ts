@@ -1,6 +1,7 @@
-import type { Request, RequestHandler } from 'express';
+import type { Request, RequestHandler, Response } from 'express';
+import { checkAccess, refuseShared } from '../../modules/auth/access.js';
 import type { Role } from '../../modules/auth/auth.schema.js';
-import { verifyToken, type AuthUser } from '../../modules/auth/token.js';
+import { type AuthUser, verifyTicket, verifyToken } from '../../modules/auth/token.js';
 import { ApiError } from '../../shared/errors.js';
 import { idParams, validate } from '../../shared/validation.js';
 import { limitUser } from './rate-limit.js';
@@ -8,19 +9,36 @@ import { limitUser } from './rate-limit.js';
 declare module 'express-serve-static-core' {
   interface Request {
     user?: AuthUser;
+    tokenVersion?: number;
   }
 }
 
-/** 401 unless the request has a valid token, 429 if the user sends far too many. Use it before the two below. */
-export const requireAuth: RequestHandler = (req, res, next) => {
+/**
+ * 401 unless the request has a valid token of an account that may still use it, 429 if it sends far too
+ * many. Use it before the two below.
+ */
+export const requireAuth: RequestHandler = async (req, res, next) => {
   const [scheme, token] = (req.get('authorization') ?? '').split(' ');
   if (scheme?.toLowerCase() !== 'bearer' || !token) {
     throw new ApiError(401, 'UNAUTHENTICATED', 'Send a token: "Authorization: Bearer <token>"');
   }
-  req.user = verifyToken(token);
-  limitUser(req.user.id, res);
+  await letIn(req, res, verifyToken(token));
   next();
 };
+
+/** For live tracking: a browser can't send the header there, so ?ticket= works too. */
+export const requireAuthOrTicket: RequestHandler = async (req, res, next) => {
+  if (typeof req.query.ticket !== 'string') return requireAuth(req, res, next);
+  await letIn(req, res, verifyTicket(req.query.ticket, validate(idParams, req.params).id));
+  next();
+};
+
+async function letIn(req: Request, res: Response, { user, version }: { user: AuthUser; version: number }) {
+  req.user = user;
+  req.tokenVersion = version;
+  limitUser(req, res);
+  await checkAccess(user.id, version, req.app.locals.testMode);
+}
 
 /** The logged-in user. */
 export function currentUser(req: Request): AuthUser {
@@ -44,5 +62,11 @@ export const requireSelf: RequestHandler = (req, _res, next) => {
   if (id !== currentUser(req).id) {
     throw new ApiError(403, 'FORBIDDEN', 'You can only do this for your own account');
   }
+  next();
+};
+
+/** 403 for the public demo logins. Use it where one visitor could spoil things for the next. */
+export const requireOwnAccount: RequestHandler = async (req, _res, next) => {
+  await refuseShared(currentUser(req).id);
   next();
 };

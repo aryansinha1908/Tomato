@@ -8,9 +8,9 @@ type Times = { ready?: number; assigned?: number; picked?: number; delivered?: n
 
 function classify(
   { ready, assigned, picked, delivered }: Times,
-  seen: { now?: number; expected?: number; ignoredMin?: number; riderSilent?: boolean } = {},
+  seen: { now?: number; expected?: number; ignoredMin?: number; riderSilent?: boolean; startM?: number } = {},
 ) {
-  const { now = 60, ignoredMin = 0, riderSilent = false } = seen;
+  const { now = 60, ignoredMin = 0, riderSilent = false, startM = 0 } = seen;
   const expected = seen.expected ?? delivered ?? now;
   const order: Journey = {
     status: delivered ? 'DELIVERED' : picked ? 'PICKED_UP' : ready ? 'READY' : 'ACCEPTED',
@@ -18,14 +18,14 @@ function classify(
     accepted_at: at(0), promised_at: at(25), ready_at: at(ready ?? null), assigned_at: at(assigned ?? null),
     picked_up_at: at(picked ?? null), delivered_at: at(delivered ?? null),
   };
-  const observed = { expectedAt: T0 + expected * 60_000, ignoredS: ignoredMin * 60, riderSilent };
+  const observed = { expectedAt: T0 + expected * 60_000, ignoredS: ignoredMin * 60, riderSilent, riderStartM: startM };
   const { lateS, reason } = classifyDelay(order, observed, T0 + now * 60_000);
   return `${reason} ${Math.round(lateS / 60)}`;
 }
 
 it.each([
   ['on time', { ready: 15, assigned: 16, picked: 18, delivered: 24 }, {}, 'NOT_LATE 0'],
-  ['one minute over still counts as on time', { ready: 15, assigned: 16, picked: 18, delivered: 26 }, {}, 'NOT_LATE 0'],
+  ['one minute over still counts as on time', { ready: 15, assigned: 16, picked: 18, delivered: 26 }, {}, 'NOT_LATE 1'],
   ['on time overall, although the kitchen was slow', { ready: 17, assigned: 17, picked: 18, delivered: 24 }, {}, 'NOT_LATE 0'],
   ['still cooking after 35 minutes', {}, { now: 35, expected: 45 }, 'RESTAURANT_SLOW 20'],
   ['slow kitchen, delivered since', { ready: 40, assigned: 41, picked: 43, delivered: 50 }, {}, 'RESTAURANT_SLOW 25'],
@@ -38,11 +38,12 @@ it.each([
   ['the rider went silent', { ready: 15, assigned: 16, picked: 18 }, { now: 50, expected: 55, riderSilent: true }, 'RIDER_OFFLINE 30'],
   ['the worst of several slow stages wins', { ready: 25, assigned: 45, picked: 50, delivered: 60 }, {}, 'NO_RIDER_AVAILABLE 35'],
   ['the rider starts far away: late before any stage is over its plan', { ready: 15, assigned: 16 }, { now: 17, expected: 35 }, 'RIDER_SLOW 10'],
+  ['a rider 9 km away was the nearest: not their fault', { ready: 15, assigned: 16, picked: 44, delivered: 50 }, { startM: 9_000 }, 'NO_RIDER_AVAILABLE 25'],
 ])('%s', (_, times, seen, expected) => {
   expect(classify(times, seen)).toBe(expected);
 });
 
 it('an order without a promise is never late', () => {
   const order = { status: 'PLACED', prep_minutes: 15, accepted_at: null, promised_at: null } as Journey;
-  expect(classifyDelay(order, { expectedAt: T0, ignoredS: 0, riderSilent: false }).reason).toBe('NOT_LATE');
+  expect(classifyDelay(order, { expectedAt: T0, ignoredS: 0, riderSilent: false, riderStartM: 0 }).reason).toBe('NOT_LATE');
 });

@@ -7,10 +7,10 @@ import type { OrderStatus } from '../../src/modules/orders/order.schema.js';
 
 export type Actor = { id: string; token: string };
 
-export async function makeUser(role: Role, { capacity = 2 } = {}): Promise<Actor> {
+export async function makeUser(role: Role, { capacity = 2, status = 'active' } = {}): Promise<Actor> {
   const { rows } = await pool.query<{ id: string }>(
-    "INSERT INTO users (role, name) VALUES ($1::user_role, 'Test ' || $1::text) RETURNING id",
-    [role],
+    "INSERT INTO users (role, name, status) VALUES ($1::user_role, 'Test ' || $1::text, $2) RETURNING id",
+    [role, status],
   );
   const id = rows[0]!.id;
   if (role === 'restaurant') {
@@ -58,13 +58,16 @@ export async function makeOrder(
 
   const { rows } = await pool.query<{ id: string }>(
     `INSERT INTO orders (customer_id, restaurant_id, rider_id, status, total, drop_lat, drop_lng,
-                         idempotency_key, request_hash ${unique.map((c) => `, ${c}`).join('')})
-     VALUES ($1, $2, $3, $4, 240, 12.98, 77.6, gen_random_uuid()::text, 'fixture'
+                         idempotency_key, request_hash, refund_owed ${unique.map((c) => `, ${c}`).join('')})
+     VALUES ($1, $2, $3, $4, 240, 12.98, 77.6, gen_random_uuid()::text, 'fixture', $5
              ${unique.map(() => ', now()').join('')})
      RETURNING id`,
-    [customer.id, restaurant.id, assigned ? rider.id : null, status],
+    [customer.id, restaurant.id, assigned ? rider.id : null, status, status === 'CANCELLED' && paid ? 240 : 0],
   );
   const id = rows[0]!.id;
+  if (paid) {
+    await pool.query("INSERT INTO payment_events (id, type, order_id, amount) VALUES ('evt_first_' || $1::text, 'payment.succeeded', $1::uuid, 240)", [id]);
+  }
   if (offer) {
     await pool.query(
       `INSERT INTO offers (order_id, rider_id, status, expires_at)

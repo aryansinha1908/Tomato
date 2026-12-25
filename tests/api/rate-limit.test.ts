@@ -40,12 +40,12 @@ describe('questions to support', () => {
   it.each([
     ['fails', () => Promise.reject(new Error('Redis is down'))],
     ['hangs', () => new Promise(() => {})],
-  ])('still answers when Redis %s', async (_name, broken) => {
+  ])('still answers, and still counts, when Redis %s', async (_name, broken) => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(redis, 'eval').mockImplementation(broken as never);
     const { token } = await makeUser('customer');
     const start = performance.now();
-    expect(count(await times(12, () => ask(token)), 200)).toBe(12);
+    expect(count(await times(12, () => ask(token)), 200)).toBe(10);
     expect(performance.now() - start).toBeLessThan(2_000);
   });
 });
@@ -73,7 +73,7 @@ describe('every request with a login', () => {
     expect((await me()).status).toBe(200);
     // Emptied a second from now, so it can't refill before the request below arrives.
     const soon = Date.now() + 1_000;
-    for (let i = 0; i < EVERYTHING.burst; i++) expect(takeLocal(id, EVERYTHING, soon)).toBe(0);
+    for (let i = 0; i < EVERYTHING.real.burst; i++) expect(takeLocal(`all:${id}`, EVERYTHING.real, soon)).toBe(0);
     const refused = await me();
     expect(refused.status).toBe(429);
     expect(refused.headers.get('retry-after')).toBe('1');

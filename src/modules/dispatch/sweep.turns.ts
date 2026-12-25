@@ -1,6 +1,8 @@
+import { pool } from '../../infra/postgres.js';
 import { redis } from '../../infra/redis.js';
 import { forgetSilentRiders } from '../locations/location.store.js';
-import { sweep } from './sweep.js';
+import { forgetOldAddresses } from '../orders/privacy.js';
+import { repairSlots, sweep } from './sweep.js';
 
 // Who sweeps, and when. Normally the worker does, once a second. When no worker is sweeping, because it
 // is resting, crashed or out of its free hours, the API does it whenever riders ask for offers.
@@ -29,15 +31,23 @@ export async function attempt(name: string, task: () => Promise<unknown>): Promi
   }
 }
 
+/** For /health. */
+export const someoneSweeps = async () => (await redis.exists(SWEEPING)) === 1;
+
 /** The worker repeats this well within HOLD_MS. If it dies, the API takes over once the key runs out. */
 export const workerIsSweeping = () => redis.set(SWEEPING, 'worker', 'PX', HOLD_MS);
 
 const longWaitsDue = every(30_000);
 const cleanupDue = every(60_000);
+const privacyDue = every(60 * 60_000);
 
 export async function sweepOnce(): Promise<void> {
   await attempt('Sweep', () => sweep({ longWaits: longWaitsDue() }));
-  if (cleanupDue()) await attempt('Cleanup', forgetSilentRiders);
+  if (cleanupDue()) {
+    await attempt('Cleanup', forgetSilentRiders);
+    await attempt('Checking slots', repairSlots);
+  }
+  if (privacyDue()) await attempt('Forgetting old addresses', () => forgetOldAddresses(pool));
 }
 
 const apiTurnDue = every(PAUSE_MS);

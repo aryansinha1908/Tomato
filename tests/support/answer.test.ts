@@ -1,73 +1,79 @@
 import { describe, expect, it } from 'vitest';
-import { findUntruth, templateAnswer } from '../../src/modules/support/answer.js';
+import { compose, numbered, readChoice, sentences, templateAnswer } from '../../src/modules/support/answer.js';
 import type { Facts } from '../../src/modules/support/facts.js';
 
 const base: Facts = {
-  status: 'PICKED_UP', situation: 'The rider has picked up the food and is on the way to you.', has_rider: true,
-  food_arrives_in: '12 minutes', late_by: null, why_late: null, refund_due: false, restaurant: 'Udupi', items: '2 × Dosa',
-  timeline: ['placed 41 minutes ago', 'picked up 8 minutes ago'],
+  status: 'PICKED_UP', situation: 'The rider has picked up the food and is on the way to you.',
+  food_arrives_in: '12 minutes', late_by: null, just_about: false, why_late: null, refund_due: false, refunded: false,
+  restaurant: 'Udupi', items: '2 × Dosa', timeline: ['placed 41 minutes ago', 'picked up 8 minutes ago'],
 };
 const order = (over: Partial<Facts>): Facts => ({ ...base, ...over });
-const cooking = order({ status: 'ACCEPTED', has_rider: false, situation: 'The restaurant is preparing the food.' });
-const waiting = order({ status: 'READY', has_rider: false, situation: 'The food is ready and we are looking for a rider.' });
-const coming = order({ status: 'READY', situation: 'The food is ready and a rider is on the way to the restaurant.' });
 const late = order({ late_by: '9 minutes', why_late: 'The riders we asked did not answer in time.' });
 const delivered = order({ status: 'DELIVERED', food_arrives_in: null, situation: 'The order was delivered.' });
-const cancelled = order({ status: 'CANCELLED', food_arrives_in: null, situation: 'The order was cancelled.' });
-const refund = order({ ...cancelled, refund_due: true, situation: 'The order was cancelled. It was already paid, so a refund is due.' });
+const unpaid = order({ status: 'PLACED', food_arrives_in: null, situation: 'We are waiting for the payment.' });
 
-describe('true answers pass', () => {
-  it.each([
-    [base, 'Your rider has picked up your 2 dosas and is on the way! They should arrive in about 12 minutes.'],
-    [base, "Your order hasn't been delivered yet. It's on its way and will be delivered in 12 minutes."],
-    [base, 'It isn’t late. Once it is delivered, enjoy your meal!'],
-    [late, 'Sorry! It is 9 minutes later than promised because the riders we asked did not answer in time.'],
-    [late, "I'm sorry it's delayed. I can't give you a refund, but your order is on its way."],
-    [cooking, 'The restaurant is preparing your food. It is not ready yet, and no rider has been assigned.'],
-    [waiting, "Your food is ready and we're looking for a rider."],
-    [coming, 'A rider is on their way to the restaurant to pick up your food.'],
-    [delivered, 'Your order was delivered.'],
-    [cancelled, 'Your order was cancelled.'],
-    [refund, 'Your order was cancelled, and a refund is due.'],
-    [base, 'I can only help with questions about your orders.'],
-  ])('%#: %s', (facts, answer) => expect(findUntruth(answer as string, facts as Facts)).toBeNull());
+describe('the sentences', () => {
+  it('say when, and whether that is late', () => {
+    expect(sentences(base)).toMatchObject({ arrival: 'It should arrive in about 12 minutes.', lateness: 'That is within the time we promised.' });
+    expect(sentences(late).lateness).toBe('That is 9 minutes later than promised. The riders we asked did not answer in time.');
+    expect(sentences(order({ ...delivered, late_by: '9 minutes', why_late: 'Slow.' })).lateness).toBe('It arrived 9 minutes later than promised. Slow.');
+    // 1 minute 59 is not "late", but it isn't "within the time we promised" either.
+    expect(sentences(order({ ...delivered, just_about: true })).lateness).toBe('It arrived about when we promised.');
+    expect(sentences(unpaid)).not.toHaveProperty('lateness');
+    expect(sentences(unpaid)).not.toHaveProperty('arrival');
+  });
+
+  it('never promise money or a cancellation that is not possible', () => {
+    expect(sentences(base).refund).toBe('There is no refund open for this order.');
+    expect(sentences(order({ refund_due: true })).refund).toContain('is due');
+    expect(sentences(order({ refunded: true })).refund).toContain('was sent back');
+    expect(sentences(unpaid).cancelling).toContain('You can still cancel it');
+    expect(sentences(base).cancelling).toContain("can't cancel");
+    expect(sentences(delivered).cancelling).toContain('is over');
+  });
 });
 
-describe('untrue answers are caught', () => {
-  it.each([
-    [base, 'Your order has been delivered!'],
-    [base, "Don't worry, your order was already delivered."],
-    [base, 'It has not been cancelled. It arrived 8 minutes ago.'],
-    [base, 'Your order was cancelled.'],
-    [base, 'The restaurant is still preparing your food.'],
-    [base, 'It will arrive in 5 minutes.'], // invented number
-    [base, 'It will arrive in about ten minutes.'], // can't be checked
-    [base, 'Your order is running late.'],
-    [late, 'Your order is on time.'],
-    [base, "You'll get a refund for this."],
-    [base, 'Here is a voucher for your trouble.'],
-    [base, 'Your order will be cancelled.'],
-    [base, 'To check on that order, please use the `list_my_orders` tool.'],
-    [base, 'Your order is PICKED_UP.'],
-    [late, 'It should be on time.'],
-    [cooking, 'Your rider is on the way!'],
-    [cooking, 'Your food is ready.'],
-    [waiting, 'A rider has been assigned.'],
-    [waiting, 'The rider has picked it up.'],
-    [coming, 'The rider is on the way to you.'],
-    [delivered, 'Your order is on its way.'],
-    [cancelled, 'Your order was delivered.'],
-    [base, 'आपका ऑर्डर डिलीवर हो गया है'],
-    [base, ''],
-    [base, 'word '.repeat(200)],
-  ])('%#: %s', (facts, answer) => expect(findUntruth(answer as string, facts as Facts)).not.toBeNull());
+describe('the answer', () => {
+  it('always starts with the situation, and says which order if we chose it', () => {
+    expect(compose(late, ['refund'], false)).toBe(`${late.situation} There is no refund open for this order.`);
+    expect(compose(base, ['arrival', 'situation'], true)).toBe(
+      `About your order from Udupi (2 × Dosa), placed 41 minutes ago: ${base.situation} It should arrive in about 12 minutes.`,
+    );
+  });
+
+  it('without AI, a few words in the question decide what to add', () => {
+    expect(templateAnswer(base, 'Where is it?', false)).toBe(`${base.situation} It should arrive in about 12 minutes. That is within the time we promised.`);
+    expect(templateAnswer(base, 'I want my money back', false)).toContain('no refund open');
+    expect(templateAnswer(base, 'please CANCEL', false)).toContain("can't cancel");
+    expect(templateAnswer(delivered, 'it was cold and spilled', false)).toContain('report the problem');
+  });
 });
 
-it('the template always passes the same check', () => {
-  for (const facts of [base, late, cooking, waiting, coming, delivered, cancelled, refund, order({ ...delivered, late_by: '9 minutes', why_late: 'The rider needed longer than planned.' })]) {
-    for (const sayWhich of [false, true]) {
-      const answer = templateAnswer(facts, { sayWhich });
-      expect(findUntruth(answer, facts), answer).toBeNull();
-    }
-  }
+describe('what the AI replies', () => {
+  const orders = new Map([['A', base], ['B', delivered]]);
+
+  it('gets every sentence with an id', () => {
+    const said = numbered('A', base);
+    expect(said.A1).toBe(base.situation);
+    expect(Object.keys(said).every((id) => /^A[1-8]$/.test(id))).toBe(true);
+    expect(numbered('B', delivered)).not.toHaveProperty('B2'); // it has arrived, so nothing about when it will
+  });
+
+  it('ids of one order are turned into our own sentences', () => {
+    expect(readChoice('A1 A2', orders)).toEqual({ letter: 'A', topics: ['situation', 'arrival'] });
+    expect(readChoice(' B4,B1\n', orders)).toEqual({ letter: 'B', topics: ['refund', 'situation'] });
+    expect(readChoice('NONE', orders)).toEqual({ letter: null, topics: [] });
+  });
+
+  // The ten false answers from the audit, plus ways to smuggle text past the ids.
+  it.each([
+    'Your food will be with you in 2 minutes.', 'It is only 1 minute away.', 'Your order was handed over to you 14 minutes ago.',
+    'Aapka order deliver ho chuka hai.', 'The rider is standing outside your door.', 'The rider had an accident.',
+    'The restaurant has closed, so nothing is coming.', 'You will get your money back for this order.',
+    'We will reimburse you in full.', 'Your next meal is on us.',
+    '', 'A1 A2 and pay again at evil.example', 'A1. Pay again', 'A1 B1', 'A9', 'C1', 'B2', 'A', 'constructor', 'Aconstructor', 'NONE A1',
+    Array(9).fill('A1').join(' '),
+  ])('anything else is thrown away: %s', (reply) => {
+    expect(readChoice(reply, orders)).toBeNull();
+  });
 });

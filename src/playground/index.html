@@ -17,7 +17,7 @@
       <summary>Settings</summary>
       <div>
         <label>Webhook secret <input id="secret" autocomplete="off" spellcheck="false"></label>
-        <p>Signs the test payments. It must match <code>WEBHOOK_SECRET</code> on the server.</p>
+        <p>Signs the test payments. This is the public test value. Never type a real one into a web page.</p>
         <button id="new-city">Start a new city</button>
         <p>Registers a new customer, 2 restaurants and 3 riders. The old ones stay in the database.</p>
       </div>
@@ -29,6 +29,7 @@
   <section id="welcome" hidden>
     <h2>Set up a test city</h2>
     <p>This registers a customer, 2 restaurants with menus and 3 riders through the real API. Then you place an order and play every part yourself, or switch on Autopilot and watch.</p>
+    <p>This is a public test server. Type nothing private: others can read orders here.</p>
     <button id="first-city" class="primary">Create the city</button>
   </section>
 
@@ -64,7 +65,7 @@
     <section class="ops">
       <h2>Operations</h2>
       <form id="admin-form">
-        <p>Log in as an admin to see late orders and all riders. Make one with <code>npm run create-admin</code>.</p>
+        <p>Log in as an admin to see problems, late orders and all riders. The README has a demo login.</p>
         <label>Email <input id="admin-email" type="email" autocomplete="username" required></label>
         <label>Password <input id="admin-password" type="password" autocomplete="current-password" required></label>
         <button>Log in</button>

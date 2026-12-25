@@ -3,11 +3,13 @@ import { describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { requireAuth, requireRole, requireSelf } from '../../src/api/middleware/auth.js';
 import { errorHandler } from '../../src/api/middleware/errors.js';
+import { pool } from '../../src/infra/postgres.js';
 import { signToken } from '../../src/modules/auth/token.js';
+import { makeUser } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
 
-const rider = '3f0c5c1e-6a51-4a0e-9d57-0c3a2d1b7e11';
-const other = '8d1f0b52-58a5-4c55-a3e7-7f6a3c1f2b22';
+const { id: rider, token } = await makeUser('rider');
+const { id: other } = await makeUser('rider');
 
 // Tests requireRole and requireSelf alone, on a small app.
 const small = express();
@@ -19,7 +21,6 @@ small.use(errorHandler);
 
 describe('roles and ownership', () => {
   const call = serve(small);
-  const token = signToken({ id: rider, role: 'rider' });
 
   it('lets a rider reach their own record', async () => {
     expect((await call('GET', `/riders/${rider}`, { token })).status).toBe(200);
@@ -47,6 +48,26 @@ describe('roles and ownership', () => {
 
 describe('error format', () => {
   const call = serve(createApp({ evalHooks: false }));
+
+  it('a database we cannot reach is a 503 that says when to try again, not our mistake', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const down = Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' });
+    vi.spyOn(pool, 'query').mockRejectedValueOnce(down as never);
+    const res = await call('POST', '/api/auth/login', { body: { email: 'a@example.com', password: 'whatever' } });
+    expect([res.status, res.body.error.code, res.headers.get('retry-after')]).toEqual([503, 'UNAVAILABLE', '2']);
+    vi.restoreAllMocks();
+  });
+
+  it('every answer has the safety headers, and other websites may call the API', async () => {
+    const res = await call('GET', '/nope');
+    expect(Object.fromEntries(['x-content-type-options', 'cache-control', 'access-control-allow-origin'].map((h) => [h, res.headers.get(h)]))).toEqual({
+      'x-content-type-options': 'nosniff', 'cache-control': 'no-store', 'access-control-allow-origin': '*',
+    });
+    expect(res.headers.get('x-request-id')).toMatch(/^[0-9a-f-]{36}$/);
+    const asked = await call('OPTIONS', '/api/orders');
+    expect(asked.status).toBe(204);
+    expect(asked.headers.get('access-control-allow-headers')).toContain('Idempotency-Key');
+  });
 
   it.each([
     ['unknown route', 'GET', '/nope', undefined, 404, 'NOT_FOUND'],

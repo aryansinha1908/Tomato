@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
 import { type Actor, eventTypes, makeMenuItem, makeOrder, makeUser } from '../helpers/fixtures.js';
+import { forgetOldAddresses } from '../../src/modules/orders/privacy.js';
 import { serve } from '../helpers/server.js';
 
 const call = serve(createApp({ evalHooks: false }));
@@ -30,7 +31,7 @@ const countOrders = async (customerId: string) =>
 describe('placing an order', () => {
   it('works out the total from menu prices, ignoring any price sent', async () => {
     const { customer, shop, dosa, body } = await setup();
-    const res = await place(customer, { ...body, items: [{ menu_item_id: dosa, qty: 2, price: 1 }], total: 5 });
+    const res = await place(customer, { ...body, items: [{ menu_item_id: dosa, qty: 2, price: 1 }] });
     expect(res.status).toBe(201);
     expect(res.body).toMatchObject({
       id: expect.any(String),
@@ -144,7 +145,7 @@ describe('idempotency', () => {
     for (let round = 0; round < 5; round++) {
       const { customer, body } = await setup();
       const key = randomUUID();
-      const all = await Promise.all(Array.from({ length: 50 }, () => place(customer, body, key)));
+      const all = await Promise.all(Array.from({ length: 50 }, () => place(customer, body, key, testMode)));
       expect(all.map((r) => r.status)).toEqual(Array(50).fill(201));
       expect(new Set(all.map((r) => r.body.id)).size).toBe(1);
       expect(await countOrders(customer.id)).toBe(1);
@@ -156,7 +157,7 @@ describe('idempotency', () => {
 
 describe('test mode (EVAL_HOOKS_ENABLED=true)', () => {
   it('accepts items with their own name and price', async () => {
-    const { customer, shop } = await setup();
+    const [customer, shop] = [await makeUser('customer'), await makeUser('restaurant')];
     const res = await place(
       customer,
       { restaurant_id: shop.id, items: [{ name: 'Dosa', unit_price: 120, quantity: 2 }, { name: 'Tea', price: 30 }], drop: { lat: 12.9, lng: 77.5 } },
@@ -172,7 +173,7 @@ describe('test mode (EVAL_HOOKS_ENABLED=true)', () => {
   });
 
   it('fills in a missing drop (the restaurant) and missing items (one test item)', async () => {
-    const { customer, shop } = await setup();
+    const [customer, shop] = [await makeUser('customer'), await makeUser('restaurant')];
     const res = await place(customer, { restaurantId: shop.id }, randomUUID(), testMode);
     expect(res.status).toBe(201);
     expect(res.body.drop).toEqual({ lat: 12.97, lng: 77.59 });
@@ -185,6 +186,128 @@ describe('test mode (EVAL_HOOKS_ENABLED=true)', () => {
       const res = await place(customer, { restaurant_id: shop.id, items }, randomUUID(), testMode);
       expect(res.status).toBe(400);
     }
+  });
+});
+
+describe('nothing the customer writes gets lost', () => {
+  it('keeps the notes, for the kitchen and the assigned rider', async () => {
+    const { customer, shop, body } = await setup();
+    const res = await place(customer, { ...body, instructions: ' No peanuts, allergy! ' });
+    expect(res.body.notes).toBe('No peanuts, allergy!');
+    expect((await call('GET', `/api/orders/${res.body.id}`, { token: shop.token })).body.notes).toBe('No peanuts, allergy!');
+  });
+
+  it('refuses a field it does not know, and names it', async () => {
+    const { customer, dosa, body } = await setup();
+    const res = await place(customer, { ...body, tip: 20, items: [{ menu_item_id: dosa, qty: 1, spicy: true }] });
+    expect(res.status).toBe(400);
+    expect(res.body.error.details).toEqual([{ path: 'tip', message: 'Unknown field' }, { path: 'items.0.spicy', message: 'Unknown field' }]);
+    expect(await countOrders(customer.id)).toBe(0);
+  });
+
+  it('in test mode it goes on, and says what it ignored', async () => {
+    const { customer, dosa, body } = await setup();
+    const res = await place(customer, { ...body, tip: 20, items: [{ menu_item_id: dosa, count: 3 }] }, randomUUID(), testMode);
+    expect(res.status).toBe(201);
+    expect(res.body).toMatchObject({ total: 360, ignored_fields: ['tip'] });
+    expect((await place(customer, body, randomUUID(), testMode)).body).not.toHaveProperty('ignored_fields');
+  });
+});
+
+describe('orders that make no sense', () => {
+  it.each([
+    ['an address on another continent', { drop: { lat: 52.52, lng: 13.4 } }, 'TOO_FAR'],
+    ['latitude and longitude swapped', { drop: { lat: 77.59, lng: 12.97 } }, 'TOO_FAR'],
+  ])('%s', async (_name, change, code) => {
+    const { customer, body } = await setup();
+    const res = await place(customer, { ...body, ...change });
+    expect([res.status, res.body.error.code]).toEqual([422, code]);
+  });
+
+  it('only free dishes: it would wait for a payment for ever', async () => {
+    const { customer, shop, body } = await setup();
+    const water = await makeMenuItem(shop.id, 0);
+    expect((await place(customer, { ...body, items: [{ menu_item_id: water, qty: 1 }] })).body.error.code).toBe('NOTHING_TO_PAY');
+  });
+
+  it('invented dishes at a restaurant that has a menu, also in test mode', async () => {
+    const { customer, shop, body } = await setup();
+    const res = await place(customer, { ...body, restaurant_id: shop.id, items: [{ name: 'Gold', price: 1 }] }, randomUUID(), testMode);
+    expect([res.status, res.body.error.code]).toEqual([422, 'MENU_ITEM_REQUIRED']);
+  });
+
+  it('a restaurant that is closed, not approved or blocked', async () => {
+    const { customer, shop, body } = await setup();
+    await pool.query('UPDATE restaurants SET accepting_orders = false WHERE id = $1', [shop.id]);
+    expect((await place(customer, body)).body.error.code).toBe('RESTAURANT_CLOSED');
+    await pool.query("UPDATE users SET status = 'pending' WHERE id = $1", [shop.id]);
+    expect((await place(customer, body)).body.error.code).toBe('UNKNOWN_RESTAURANT');
+  });
+});
+
+describe('who sees the address', () => {
+  const EXACT = { lat: 12.9812, lng: 77.6034 };
+  const dropSeenBy = async (orderId: string, who: Actor) => (await call('GET', `/api/orders/${orderId}`, { token: who.token })).body.drop;
+
+  it('the customer, admins and the rider who carries it. Others see the area', async () => {
+    const order = await makeOrder('READY', { offer: 'PENDING' });
+    await pool.query("UPDATE orders SET drop_lat = $2, drop_lng = $3, notes = 'Ring twice' WHERE id = $1", [order.id, EXACT.lat, EXACT.lng]);
+    const area = { lat: 12.98, lng: 77.6 };
+    expect(await dropSeenBy(order.id, order.customer)).toEqual(EXACT);
+    expect(await dropSeenBy(order.id, order.admin)).toEqual(EXACT);
+    expect(await dropSeenBy(order.id, order.restaurant)).toEqual(area);
+    expect(await dropSeenBy(order.id, order.rider)).toEqual(area); // only asked so far
+
+    const offer = await pool.query('SELECT id FROM offers WHERE order_id = $1', [order.id]);
+    const accepted = await call('POST', `/api/riders/${order.rider.id}/offers/${offer.rows[0].id}/accept`, { token: order.rider.token });
+    expect(accepted.body).toMatchObject({ drop: EXACT, notes: 'Ring twice', pickup: { name: 'Test restaurant', lat: 12.97, lng: 77.59 } });
+    for (const status of ['PICKED_UP', 'DELIVERED']) {
+      expect(await dropSeenBy(order.id, order.rider)).toEqual(EXACT);
+      await call('POST', `/api/orders/${order.id}/status`, { token: order.rider.token, body: { status } });
+    }
+    expect(await dropSeenBy(order.id, order.rider)).toEqual(area); // delivered: no list of home addresses
+  });
+
+  it('30 days later nobody needs it any more', async () => {
+    const [old, recent, active] = [await makeOrder('DELIVERED'), await makeOrder('DELIVERED'), await makeOrder('ACCEPTED')];
+    await pool.query("UPDATE orders SET drop_lat = $2, drop_lng = $3, notes = 'Ring twice' WHERE id = ANY($1::uuid[])", [[old.id, recent.id, active.id], EXACT.lat, EXACT.lng]);
+    await pool.query("UPDATE orders SET placed_at = now() - interval '31 days' WHERE id = ANY($1::uuid[])", [[old.id, active.id]]);
+    await pool.query("INSERT INTO order_events (order_id, type, data) VALUES ($1, 'SUPPORT_ANSWERED', '{\"question\": \"I am ill\"}')", [old.id]);
+    await forgetOldAddresses(pool);
+    const { rows } = await pool.query('SELECT drop_lat, notes FROM orders WHERE id = ANY($1::uuid[]) ORDER BY array_position($1::uuid[], id)', [[old.id, recent.id, active.id]]);
+    expect(rows).toEqual([{ drop_lat: 12.98, notes: null }, { drop_lat: EXACT.lat, notes: 'Ring twice' }, { drop_lat: EXACT.lat, notes: 'Ring twice' }]);
+    expect((await pool.query('SELECT data FROM order_events WHERE order_id = $1', [old.id])).rows).toEqual([{ data: {} }]);
+  });
+});
+
+describe('long lists', () => {
+  it('come in pages without skipping or repeating an order, even while new ones arrive', async () => {
+    const { customer, body } = await setup();
+    const placed: string[] = [];
+    for (let i = 0; i < 7; i++) placed.unshift((await place(customer, body)).body.id);
+    const seen: string[] = [];
+    let next: string | null = null;
+    do {
+      const page: { orders: { id: string }[]; next: string | null } = (await call('GET', `/api/orders?limit=3${next ? `&after=${next}` : ''}`, { token: customer.token })).body;
+      seen.push(...page.orders.map((o) => o.id));
+      next = page.next;
+      await place(customer, body); // arrives on a page we already read
+    } while (next);
+    expect(seen).toEqual(placed);
+  });
+
+  it('can be filtered, but only within what you may see', async () => {
+    const [mine, theirs] = [await makeOrder('CANCELLED'), await makeOrder('CANCELLED', { paid: false })];
+    const list = async (query: string, who: Actor) =>
+      (await call('GET', `/api/orders?${query}`, { token: who.token })).body.orders.map((o: { id: string }) => o.id);
+    const both = `restaurant_id=${mine.restaurant.id}`;
+    expect(await list(both, mine.admin)).toEqual([mine.id]);
+    expect(await list(both, theirs.customer)).toEqual([]);
+    const refunds = await list('refund_due=true', mine.admin);
+    expect(refunds).toContain(mine.id);
+    expect(refunds).not.toContain(theirs.id);
+    expect(await list(`from=${new Date(Date.now() + 60_000).toISOString()}`, mine.admin)).toEqual([]);
+    expect((await call('GET', '/api/orders?limit=101', { token: mine.admin.token })).status).toBe(400);
   });
 });
 

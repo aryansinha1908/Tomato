@@ -1,4 +1,5 @@
 import { redis } from '../../infra/redis.js';
+import { metresBetween } from '../orders/eta.js';
 
 // Rider positions live only in Redis: just the latest one matters, and it is replaced every 5 seconds.
 const GEO = 'riders:geo'; // where each rider is
@@ -27,6 +28,19 @@ export async function savePing(riderId: string, lat: number, lng: number): Promi
       .zadd(SEEN, now, riderId)
       .publish(riderChannel(riderId), JSON.stringify({ lat, lng, at: now } satisfies Position)), // for live tracking
   );
+}
+
+/** The rider stops work: no more offers from now on, instead of after a minute of silence. */
+export async function goOffline(riderId: string): Promise<void> {
+  await run(redis.pipeline().zrem(GEO, riderId).zadd(SEEN, Date.now() - ONLINE_MS, riderId));
+}
+
+const FASTEST_M_PER_S = 150 / 3.6; // 150 km/h
+const GPS_NOISE_M = 300;
+
+/** False if nobody could have moved that far since the last ping, as with a made-up position. */
+export function canHaveMoved(from: Position, to: { lat: number; lng: number }, now = Date.now()): boolean {
+  return metresBetween(from, to) <= GPS_NOISE_M + ((now - from.at) / 1000) * FASTEST_M_PER_S;
 }
 
 /** Online riders within `km`, nearest first. Distances are in metres. */

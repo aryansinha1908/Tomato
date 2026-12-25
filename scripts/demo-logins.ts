@@ -6,7 +6,7 @@ import { DEMO_PASSWORD, demoLoginsOff, demoLoginsOn } from '../src/modules/eval/
 try {
   if (process.argv.includes('--off')) {
     await demoLoginsOff();
-    console.log('The test logins are off. Tokens already given out last up to 24 hours');
+    console.log('The test logins are off. Whoever is logged in is logged out within 30 seconds');
   } else {
     for (const { role, email } of await demoLoginsOn()) console.log(`${role.padEnd(10)} ${email}  ${DEMO_PASSWORD}`);
   }
