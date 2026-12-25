@@ -70,6 +70,13 @@ export async function getUser(id: string): Promise<User> {
   return rows[0];
 }
 
+/** Sets the password of this account, or with null makes logging in impossible. False if there is no such account. */
+export async function setPassword(email: string, role: Role, password: string | null): Promise<boolean> {
+  const hash = password && (await bcrypt.hash(password, HASH_ROUNDS));
+  const { rowCount } = await pool.query('UPDATE users SET password_hash = $3 WHERE email = $1 AND role = $2', [email, role, hash]);
+  return rowCount === 1;
+}
+
 export function createAdmin(input: { name: string; email: string; password: string }) {
   return insertUser(pool, { ...input, role: 'admin' });
 }

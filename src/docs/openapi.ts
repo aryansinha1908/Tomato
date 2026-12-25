@@ -58,7 +58,8 @@ export function buildOpenApi({ evalHooks }: { evalHooks: boolean }) {
       version: '0.1.0',
       description:
         'Order dispatch and live rider tracking. Every error uses the same format. Any request with a login ' +
-        'can get a 429 with Retry-After, but only far above normal use.',
+        'can get a 429 with Retry-After, but only far above normal use.' +
+        (evalHooks ? '\n\n[Try it in the browser](/playground), without writing any requests.' : ''),
     },
     components: {
       securitySchemes: { bearer: { type: 'http', scheme: 'bearer', bearerFormat: 'JWT' } },

@@ -13,7 +13,7 @@ const listeners = new Set<Listener>();
 
 /**
  * Run `fn` after every committed status change. Returns a function that stops it.
- * Dispatch (M4) listens for READY, live tracking (M5) for everything.
+ * Dispatch listens for READY, live tracking for everything.
  */
 export function onOrderChange(fn: Listener): () => void {
   listeners.add(fn);

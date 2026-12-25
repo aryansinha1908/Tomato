@@ -9,7 +9,7 @@ import { serve } from '../helpers/server.js';
 const rider = '3f0c5c1e-6a51-4a0e-9d57-0c3a2d1b7e11';
 const other = '8d1f0b52-58a5-4c55-a3e7-7f6a3c1f2b22';
 
-// No real route uses requireRole and requireSelf until M3, so test them on a small app.
+// Tests requireRole and requireSelf alone, on a small app.
 const small = express();
 small.get('/riders/:id', requireAuth, requireRole('rider'), requireSelf, (_req, res) => void res.json({ ok: true }));
 small.get('/crash', () => {

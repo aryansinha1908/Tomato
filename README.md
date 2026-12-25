@@ -8,6 +8,39 @@ The backend of a food delivery app: it takes orders, finds a rider for each one,
 
 TypeScript, Express, PostgreSQL, Redis and BullMQ, running on free plans of Vercel, Neon and Upstash.
 
+## Test logins
+
+These work on the live site. The password is always `tomato-demo-login`.
+
+| Role | Email |
+| --- | --- |
+| Customer | `demo.customer@example.com` |
+| Restaurant (with a menu) | `demo.restaurant@example.com` |
+| Rider | `demo.rider@example.com` |
+| Admin | `demo.admin@example.com` |
+
+- **In the API docs:** call `POST /api/auth/login`, copy the `token` from the answer, and paste it into **Authorize**.
+- **In the test page:** the other roles are created for you. Use the admin login under **Operations** to see late orders and all riders.
+- **In scripts:** `POST /api/eval/actors` creates as many test users as you like and returns their tokens.
+
+On your own computer, `npm run demo-logins` creates the same accounts.
+
+## Feature status
+
+| Requirement | Status | Where to see it |
+| --- | --- | --- |
+| Auth and roles | Done | The logins above. Every error has the same format. |
+| Order state machine, idempotent order creation | Done | `POST /api/orders`, `POST /api/orders/:id/status` |
+| Rider locations, offline after 60 seconds | Done | `POST /api/riders/:id/location`. Admins see who is online in `GET /api/riders`. |
+| Dispatch, safe when run in parallel | Done | `GET /api/riders/:id/offers` and `…/accept`, or Autopilot on the test page |
+| Live tracking with an ETA | Done | `GET /api/orders/:id/track` ([server-sent events](#follow-an-order-live)) |
+| Payments: signed webhook, processed once | Done | `POST /api/payments/webhook` |
+| AI support, delay reasons for ops | Done | `POST /api/support/ask`. Admins see all late orders and why in `GET /api/ops/late-orders`. |
+| Integration tests for dispatch races | Done | [`tests/dispatch/race.test.ts`](tests/dispatch/race.test.ts) |
+| Simulator script | Done | `npm run simulate`, with its latest [result](#results) |
+| Bonus: rate limiting | Done, live | The 11th support question in a burst gets a 429 ([limits](#rate-limits)) |
+| Bonus: batching, surge-aware assignment | Not built | A rider can carry 2 orders, but they aren't picked to share a route. |
+
 ## Architecture
 
 ```mermaid
@@ -160,8 +193,26 @@ Too many requests get a 429 with a `Retry-After` header. Each customer can ask s
 - **Refunds aren't sent.** An order cancelled after payment shows `refund_due`, and someone has to pay it back.
 - **The AI check knows a fixed list of English claims.** A false sentence worded in a way it doesn't know could get through. The `status` field would still be right.
 - **Free plans run out.** The worker can run about 17 days a month, and Gemini allows a limited number of questions a day. After that, answers come from the template.
-- **The live site is in test mode.** The test page, the test logins and the webhook secret are public so that it can be judged. After that, the first two are turned off and the secret is changed.
+- **The live site is in test mode.** The test page, the test logins (with an admin) and the webhook secret are public so that it can be judged. After that, the first two are turned off and the secret is changed.
 - **At 10 times the traffic,** the free Redis and database quotas run out first, then one worker is too few. The dispatch code already works with several workers. After that, rider positions would be split by city.
+
+## AI usage log
+
+| When | Tool | What for |
+| --- | --- | --- |
+| 21 Dec | Claude chat | Refining the design. I drafted the first version, and verified the final one before any code was written. |
+| 21 Dec | Claude Code | Project setup, configuration and migrations |
+| 22 Dec | Claude Code | Writing the code and tests from that design, one requirement at a time, then the simulator, rate limiting and the test page. Checking the live site after each deployment. |
+| 23 to 25 Dec | Claude Code | Fixes, one last full check on the live site, and these documents |
+
+**My part:** I drafted the design and verified the final version, chose the hosting and the AI provider, had the code organised by topic, set the order of the work, set up Vercel, Neon and Upstash, and put it live. Along the way I learned how to implement and navigate new technologies and challenges, such as Redis, background jobs and race conditions.
+
+**Problems found by testing, and fixed:**
+- The first version of dispatch stopped looking for a rider after 15 minutes, so an order could wait forever. Now it keeps trying.
+- On the live site, a question about an earlier order was answered with facts about the current one. Now the answer says which order it means.
+- Riders from an earlier test city got the offers of a new one and never answered. Now every test city has its own place on the map.
+
+Gemini is part of the product, where it words the support answers. It wasn't used to build it.
 
 ## Find your way around
 

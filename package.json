@@ -11,6 +11,7 @@
     "dev": "tsx watch --env-file-if-exists=.env src/api/main.ts",
     "dev:worker": "tsx watch --env-file-if-exists=.env src/worker/main.ts",
     "migrate": "tsx --env-file-if-exists=.env scripts/migrate.ts",
+    "demo-logins": "tsx --env-file-if-exists=.env scripts/demo-logins.ts",
     "create-admin": "tsx --env-file-if-exists=.env scripts/create-admin.ts",
     "pay": "tsx --env-file-if-exists=.env scripts/mock-payment.ts",
     "load:pings": "tsx scripts/load-pings.ts",

@@ -1,7 +1,7 @@
 import type pg from 'pg';
 import type { OrderStatus } from './order.schema.js';
 
-// Small SQL pieces shared by orders, payments (M6) and dispatch (M4).
+// Small SQL pieces shared by orders, payments and dispatch.
 // Lock in this order everywhere: order, then offer, then rider. Then two transactions
 // can never each hold a lock the other is waiting for (a deadlock).
 

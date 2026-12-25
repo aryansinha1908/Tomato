@@ -205,7 +205,7 @@ const stampColumn = {
   CANCELLED: 'cancelled_at',
 } as const;
 
-/** The first ETA. An order that arrives later than this is late (M7). */
+/** The first ETA. An order that arrives later than this is late. */
 async function promiseSeconds(db: Db, order: OrderRow): Promise<number> {
   const { rows } = await db.query<{ lat: number; lng: number; prep_minutes: number }>(
     'SELECT lat, lng, prep_minutes FROM restaurants WHERE id = $1',
@@ -218,7 +218,7 @@ async function promiseSeconds(db: Db, order: OrderRow): Promise<number> {
 
 /**
  * Moves a locked order to `to` and does what that move requires. Callers check the move is
- * allowed first. Also used by the payment webhook (M6).
+ * allowed first. Also used by the payment webhook.
  */
 export async function applyTransition(
   db: pg.ClientBase,

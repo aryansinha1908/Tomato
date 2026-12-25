@@ -8,6 +8,8 @@ it('serves the docs page and the spec', async () => {
   const page = await call('GET', '/docs');
   expect(page.status).toBe(200);
   expect(page.headers.get('content-type')).toContain('text/html');
+  const bare = await call('GET', '/');
+  expect(bare.body).toBe(page.body); // the bare link leads there too
   const { body } = await call('GET', '/openapi.json');
   expect(Object.keys(body.paths)).toEqual([
     '/health', '/api/auth/register', '/api/auth/login', '/api/auth/me',

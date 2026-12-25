@@ -24,6 +24,7 @@ export function docsRoutes(options: { evalHooks: boolean }) {
   const spec = buildOpenApi(options);
   const router = Router();
   router.get('/openapi.json', (_req, res) => void res.json(spec));
+  router.get('/', (_req, res) => res.redirect('/docs')); // whoever opens the bare link should see something useful
   router.get('/docs', (_req, res) => void res.type('html').send(page));
   return router;
 }

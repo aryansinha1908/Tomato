@@ -8,7 +8,7 @@ type Transition = { from: OrderStatus; to: OrderStatus; by: readonly Role[]; nee
 /**
  * Every allowed move. Anything not listed is rejected.
  * "Assigned to a rider" is not a status: the order stays READY and rider_id is filled in.
- * The payment webhook also moves PLACED to ACCEPTED (M6).
+ * The payment webhook also moves PLACED to ACCEPTED.
  */
 export const transitions: readonly Transition[] = [
   { from: 'PLACED', to: 'ACCEPTED', by: ['restaurant'], needsPayment: true },

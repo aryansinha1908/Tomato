@@ -251,7 +251,7 @@ All four are in Singapore, so a query doesn't travel far. A push to `main` deplo
 
 ## How it is tested
 
-The 436 tests run against a real Postgres and Redis, because mocks would hide the races.
+The 438 tests run against a real Postgres and Redis, because mocks would hide the races.
 
 - **Race test** ([`race.test.ts`](tests/dispatch/race.test.ts)): 300 ready orders at once, 100 riders with 2 slots, and 2 workers. Every job is queued three times and every accept is sent twice. Many answers arrive right at the deadline. Both workers are killed mid-run and restarted. Every order must be delivered once, and every slot must be free at the end.
 - **Rules:** all 144 combinations of status, next status and role are tried over HTTP.
