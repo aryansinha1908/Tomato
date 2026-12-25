@@ -31,6 +31,8 @@ flowchart TB
 
 **Postgres decides, Redis suggests, BullMQ schedules.** Redis can be out of date, and a job can get lost or run twice. Neither can give an order two riders, because only a Postgres transaction assigns one.
 
+The details are in [`ARCHITECTURE.md`](ARCHITECTURE.md): the data model, dispatch step by step, what happens when a part fails, and why it is built this way.
+
 ## How an order moves
 
 1. **Placed.** The customer sends an `Idempotency-Key`. A retry with the same key returns the same order.
@@ -65,7 +67,7 @@ Tracking streams        30 of 30 complete and in order, delivery shown after med
 Unexpected answers      none (25,500 requests)
 ```
 
-The tests go further: 300 orders at once, every job queued three times, every accept sent twice, and both workers killed halfway. Still 300 delivered and none assigned twice ([race test](tests/dispatch/race.test.ts)).
+The tests go further: 300 orders at once, every job queued three times, every accept sent twice, and both workers killed mid-run. Still 300 delivered and none assigned twice ([race test](tests/dispatch/race.test.ts)).
 
 ## Run it locally
 
