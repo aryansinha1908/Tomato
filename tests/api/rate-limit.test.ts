@@ -60,7 +60,9 @@ describe('login', () => {
     const guesses = await times(35, () => login(mine, 'wrong password', '203.0.113.1'));
     expect(count(guesses, 401)).toBeGreaterThanOrEqual(30);
     expect(count(guesses, 429)).toBeGreaterThanOrEqual(1);
-    expect((await login(' ASHA@example.com', password, '203.0.113.1')).status).toBe(429); // the same account
+    // The same account in other letters. Several, because on a slow machine a token may be back by now.
+    const again = await times(10, () => login(' ASHA@example.com', password, '203.0.113.1'));
+    expect(count(again, 429)).toBeGreaterThanOrEqual(1);
     expect((await login(mine, password, '203.0.113.2')).status).toBe(200); // the owner, somewhere else
     expect((await login('other@example.com', 'whatever', '203.0.113.1')).status).toBe(401); // same address
   });

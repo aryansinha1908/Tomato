@@ -14,6 +14,10 @@ const OFFER_TTL_MS = vi.hoisted(() => Number((process.env.OFFER_TTL_MS = '300'))
 const call = serve(createApp({ evalHooks: false, dispatch: { backupSweep: true } }));
 dispatchWhenReady();
 
+// These riders send no positions on their way, so each delivery alerts the admins. Not worth 600 lines here.
+const logError = console.error;
+vi.spyOn(console, 'error').mockImplementation((...line) => void (line[0] === 'ALERT:' || logError(...line)));
+
 let workers: ChildProcess[] = [];
 beforeEach(reset);
 afterEach(async () => {

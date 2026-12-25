@@ -269,7 +269,8 @@ describe('sweep', () => {
       orders.push(order.id);
     }
     await run();
-    expect((await offersOf(rider)).map((o) => o.order_id)).toEqual([orders[3], orders[1]]);
+    // Both offers go out at the same moment, so either can be the first in the list.
+    expect((await offersOf(rider)).map((o) => o.order_id).sort()).toEqual([orders[3], orders[1]].sort());
   });
 
   it('leaves offers that are still open alone', async () => {
