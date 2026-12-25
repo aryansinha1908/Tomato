@@ -1,7 +1,7 @@
 import express from 'express';
 import { docsRoutes } from '../docs/docs.routes.js';
 import { authRoutes } from '../modules/auth/auth.routes.js';
-import { dispatchRoutes } from '../modules/dispatch/dispatch.routes.js';
+import { type DispatchOptions, dispatchRoutes } from '../modules/dispatch/dispatch.routes.js';
 import { evalRoutes } from '../modules/eval/eval.routes.js';
 import { healthRoutes } from '../modules/health/health.routes.js';
 import { locationRoutes } from '../modules/locations/location.routes.js';
@@ -13,9 +13,14 @@ import { trackingRoutes, type TrackingOptions } from '../modules/tracking/tracki
 import { playgroundRoutes } from '../playground/playground.routes.js';
 import { errorHandler, notFound } from './middleware/errors.js';
 
-type AppOptions = { evalHooks: boolean; tracking?: TrackingOptions; support?: SupportOptions };
+type AppOptions = {
+  evalHooks: boolean;
+  dispatch?: DispatchOptions;
+  tracking?: TrackingOptions;
+  support?: SupportOptions;
+};
 
-export function createApp({ evalHooks, tracking, support }: AppOptions) {
+export function createApp({ evalHooks, dispatch, tracking, support }: AppOptions) {
   const app = express();
   app.disable('x-powered-by');
   app.set('trust proxy', 1); // req.ip: Vercel's proxy writes the caller's address into X-Forwarded-For
@@ -28,7 +33,7 @@ export function createApp({ evalHooks, tracking, support }: AppOptions) {
   app.use(orderRoutes({ evalHooks }));
   app.use(restaurantRoutes);
   app.use(locationRoutes);
-  app.use(dispatchRoutes);
+  app.use(dispatchRoutes(dispatch));
   app.use(trackingRoutes(tracking));
   app.use(supportRoutes(support));
   if (evalHooks) app.use(evalRoutes, playgroundRoutes);

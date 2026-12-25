@@ -1,17 +1,27 @@
+import { waitUntil } from '@vercel/functions';
 import { Router } from 'express';
 import { currentUser, requireAuth, requireRole, requireSelf } from '../../api/middleware/auth.js';
 import { validate } from '../../shared/validation.js';
 import { offerParams } from './dispatch.schema.js';
 import { acceptOffer, listOffers } from './offer.service.js';
+import { sweepIfNobodyElse } from './sweep.turns.js';
 
-export const dispatchRoutes = Router();
-const rider = requireRole('rider');
+export type DispatchOptions = { backupSweep?: boolean };
 
-dispatchRoutes.get('/api/riders/:id/offers', requireAuth, rider, requireSelf, async (req, res) => {
-  res.json({ offers: await listOffers(currentUser(req).id) });
-});
+export function dispatchRoutes({ backupSweep = false }: DispatchOptions = {}) {
+  const router = Router();
+  const rider = requireRole('rider');
 
-dispatchRoutes.post('/api/riders/:id/offers/:offerId/accept', requireAuth, rider, requireSelf, async (req, res) => {
-  const { offerId } = validate(offerParams, req.params);
-  res.json(await acceptOffer(currentUser(req).id, offerId));
-});
+  router.get('/api/riders/:id/offers', requireAuth, rider, requireSelf, async (req, res) => {
+    // Runs after the response. Without waitUntil, Vercel could freeze this process halfway through.
+    if (backupSweep) waitUntil(sweepIfNobodyElse());
+    res.json({ offers: await listOffers(currentUser(req).id) });
+  });
+
+  router.post('/api/riders/:id/offers/:offerId/accept', requireAuth, rider, requireSelf, async (req, res) => {
+    const { offerId } = validate(offerParams, req.params);
+    res.json(await acceptOffer(currentUser(req).id, offerId));
+  });
+
+  return router;
+}

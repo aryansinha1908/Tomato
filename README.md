@@ -81,7 +81,7 @@ The details are in [`ARCHITECTURE.md`](ARCHITECTURE.md): the data model, dispatc
 | A rider gets too many orders | The slot is taken when the offer is sent, and a `CHECK` in the database refuses to go over capacity. |
 | A rider accepts too late | The database clock decides, even if the job that closes the offer hasn't run yet. |
 | A tap or a webhook arrives twice | The idempotency key and the payment event's id are unique in the database. |
-| Redis or the worker crashes | Every second the worker looks in Postgres for waiting orders and overdue offers, and repairs what was lost. |
+| Redis or the worker crashes | Every second the worker looks in Postgres for waiting orders and overdue offers, and repairs what was lost. If there is no worker, the API does this when riders ask for offers. |
 | A status update gets lost on its way to the customer | A Redis message only says "look". The stream reads the changes from the order's history in Postgres, and looks every 15 seconds anyway. |
 | The AI makes something up | Code works out the status, the arrival time and the reason for a delay. Gemini only words them, and its text is checked against the facts. |
 
@@ -100,7 +100,7 @@ Tracking streams        30 of 30 complete and in order, delivery shown after med
 Unexpected answers      none (25,500 requests)
 ```
 
-The tests go further: 300 orders at once, every job queued three times, every accept sent twice, and both workers killed mid-run. Still 300 delivered and none assigned twice ([race test](tests/dispatch/race.test.ts)).
+The tests go further: 300 orders at once, every job queued three times, every accept sent twice, and both workers killed mid-run. Then the same again, starting without any worker. Still 300 delivered and none assigned twice ([race test](tests/dispatch/race.test.ts)).
 
 ## Run it locally
 
@@ -192,7 +192,7 @@ Too many requests get a 429 with a `Retry-After` header. Each customer can ask s
 - **Arrival times are rough.** They use the straight-line distance plus 30%, at 25 km/h. If a rider carries two orders, the other stop isn't counted.
 - **Refunds aren't sent.** An order cancelled after payment shows `refund_due`, and someone has to pay it back.
 - **The AI check knows a fixed list of English claims.** A false sentence worded in a way it doesn't know could get through. The `status` field would still be right.
-- **Free plans run out.** The worker can run about 17 days a month, and Gemini allows a limited number of questions a day. After that, answers come from the template.
+- **Free plans run out.** The worker can run about 17 days a month. After that, the API finds riders itself, so an offer takes about 2 seconds longer. Gemini allows a limited number of questions a day. After that, answers come from the template.
 - **The live site is in test mode.** The test page, the test logins (with an admin) and the webhook secret are public so that it can be judged. After that, the first two are turned off and the secret is changed.
 - **At 10 times the traffic,** the free Redis and database quotas run out first, then one worker is too few. The dispatch code already works with several workers. After that, rider positions would be split by city.
 
@@ -218,7 +218,7 @@ Gemini is part of the product, where it words the support answers. It wasn't use
 
 ```
 src/api          the Express app, login check, error format, rate limits
-src/worker       runs the dispatch jobs, and the check every second
+src/worker       runs the dispatch jobs, and the check every second while there is work
 src/modules      one folder per topic: orders, dispatch, payments, locations, tracking, support, …
 src/infra        connections to Postgres and Redis
 src/playground   the test page

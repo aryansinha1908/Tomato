@@ -1,30 +1,35 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { sweep } from '../modules/dispatch/sweep.js';
-import { forgetSilentRiders } from '../modules/locations/location.store.js';
+import { attempt, every, sweepOnce, workerIsSweeping } from '../modules/dispatch/sweep.turns.js';
 
-/** Sweeps every second, never two at once. Returns a function that finishes the current one and stops. */
-export function startSweeper(intervalMs = 1_000): () => Promise<void> {
-  const stop = new AbortController();
+type Options = { intervalMs?: number; restAfterMs?: number };
 
-  const attempt = async (name: string, task: () => Promise<void>) => {
-    try {
-      await task();
-    } catch (err) {
-      console.error(`${name} failed, will retry:`, (err as Error).message); // the database may be restarting
-    }
-  };
+/**
+ * Sweeps every second, never two at once. It rests when there was no job for 20 minutes, so that the
+ * free database can sleep. That is longer than the 15 minutes after which ops hear about a waiting order.
+ * While it rests, the API sweeps when riders ask for offers (see sweep.turns.ts).
+ */
+export function startSweeper({ intervalMs = 1_000, restAfterMs = 20 * 60_000 }: Options = {}) {
+  const stopping = new AbortController();
+  const signDue = every(10_000);
+  let lastJob = Date.now(); // a restarted worker starts awake, and repairs things right away
 
   const loop = (async () => {
-    // Everything runs on the first tick, so a restarted worker repairs things right away.
-    for (let tick = 0; !stop.signal.aborted; tick++) {
-      await attempt('Sweep', () => sweep({ longWaits: tick % 30 === 0 }));
-      if (tick % 60 === 0) await attempt('Cleanup', forgetSilentRiders);
-      await sleep(intervalMs, undefined, { signal: stop.signal }).catch(() => {});
+    while (!stopping.signal.aborted) {
+      if (Date.now() - lastJob < restAfterMs) {
+        if (signDue()) await attempt('Sign of life', workerIsSweeping);
+        await sweepOnce();
+      }
+      await sleep(intervalMs, undefined, { signal: stopping.signal }).catch(() => {});
     }
   })();
 
-  return async () => {
-    stop.abort();
-    await loop;
+  return {
+    /** Call this for every job: something is going on. */
+    wake: () => void (lastJob = Date.now()),
+    /** Finishes the current sweep and stops. */
+    stop: async () => {
+      stopping.abort();
+      await loop;
+    },
   };
 }

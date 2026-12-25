@@ -9,10 +9,12 @@ import { startSweeper } from './sweeper.js';
 // Background process, separate from the API: finds riders for READY orders.
 await Promise.all([pool.query('SELECT 1'), redis.ping()]);
 
+const sweeper = startSweeper();
 const connection = blockingRedis();
 const worker = new Worker(
   QUEUE,
   async (job: Job) => {
+    sweeper.wake();
     if (job.name === 'dispatch') await dispatch((job.data as Jobs['dispatch']).orderId);
     else if (job.name === 'expire') await expire((job.data as Jobs['expire']).offerId);
     else throw new Error(`Unknown job: ${job.name}`);
@@ -25,10 +27,9 @@ worker.on('error', (err) => console.error('Worker:', err.message));
 // No retry needed: the sweep finds the order or offer in Postgres within a second or two.
 worker.on('failed', (job, err) => console.error(`Job ${job?.name} failed:`, err.message));
 
-const stopSweeper = startSweeper();
 console.log('Worker running');
 
 onShutdown(async () => {
-  await Promise.all([worker.close(), stopSweeper()]); // finishes current jobs first
+  await Promise.all([worker.close(), sweeper.stop()]); // finishes current jobs first
   connection.disconnect();
 });

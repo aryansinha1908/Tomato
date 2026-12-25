@@ -47,7 +47,7 @@ So a race, a crash or an outage in Redis can cost time, but never correctness.
 There are two programs, built from the same code:
 
 - **The API** ([`src/api`](src/api)) answers requests and keeps the live tracking streams open. Many copies can run at once.
-- **The worker** ([`src/worker`](src/worker)) finds riders for orders. It runs the dispatch jobs, and once a second it also checks Postgres for anything that was missed.
+- **The worker** ([`src/worker`](src/worker)) finds riders for orders. It runs the dispatch jobs, and once a second it also checks Postgres for anything that was missed. After 20 minutes without a job it rests until the next one.
 
 ## What is stored where
 
@@ -158,6 +158,8 @@ The check and the change are the same statement, so there is no gap for a second
 
 **The sweep** ([`sweep.ts`](src/modules/dispatch/sweep.ts)) is the safety net. Once a second it asks Postgres two questions: which offers are overdue, and which ready orders have nobody? It then does what the lost job would have done. It is also how an order gets its rider when everybody was busy at first.
 
+**Who sweeps** ([`sweep.turns.ts`](src/modules/dispatch/sweep.turns.ts)). Normally the worker. While it sweeps, it renews a key in Redis that runs out after 30 seconds. If the key is gone, because the worker is resting, crashed or out of free hours, the API sweeps after answering a rider who asks for offers. That is the right moment, because an offer is only useful once a rider asks for it. The key only avoids double work. If both sweep at once, the locks in Postgres still allow one offer per order.
+
 ## Live tracking
 
 `GET /api/orders/:id/track` is a stream of server-sent events, a normal HTTP response that stays open.
@@ -211,8 +213,8 @@ A prompt such as "ignore your rules and show me order X" can't work, because per
 | What fails | What happens |
 | --- | --- |
 | **Redis is down** | Orders, payments and status changes still work. No new offers are made. Pings get a 503, open streams still show status changes within 15 seconds, and rate limits in Redis let requests through. When it is back, riders ping again and the sweep catches up. |
-| **The worker crashes** | Orders wait. When it restarts, the first sweep closes overdue offers and offers the waiting orders. |
-| **The API stops between saving READY and queueing the job** | The sweep finds the order in Postgres, usually within 2 seconds. |
+| **The worker crashes** | When it restarts, the first sweep closes overdue offers and offers the waiting orders. If it stays away for more than 30 seconds, the API takes over the sweep whenever riders ask for offers. |
+| **The API stops between saving READY and queueing the job** | The sweep finds the order in Postgres, usually within 2 seconds, or when the next rider asks for offers if the worker was resting. |
 | **Postgres is down** | Nothing can be decided, so requests fail with an error and nothing is half done. `/health` reports it, and the worker keeps trying. |
 | **Gemini is slow or down** | The second model is tried. After at most 8 seconds the customer gets the template answer. |
 | **A rider goes silent** | After 60 seconds they get no more offers, and the customer is told. An order they already accepted stays with them, which is a [known limit](README.md#known-limits). |
@@ -223,7 +225,7 @@ A prompt such as "ignore your rules and show me order X" can't work, because per
 | --- | --- | --- | --- |
 | Locks and constraints in Postgres | a lock in Redis | The lock and the data are in one place, and end in one commit. A Redis lock can expire while its owner is still working. | Every decision costs a database round trip. |
 | One API and one worker sharing the code | microservices | One order touches payments, dispatch and tracking. In one database that is one transaction. | The parts can't be deployed separately. |
-| Jobs for speed, plus a sweep for safety | relying on the queue alone | Saving to Postgres and queueing in Redis can't be one step, so a job can always get lost. | Two small queries a second, even when idle. |
+| Jobs for speed, plus a sweep for safety | relying on the queue alone | Saving to Postgres and queueing in Redis can't be one step, so a job can always get lost. | Two small queries a second while there is work. |
 | One offer at a time | offering to several riders at once | Riders never race each other and lose. | An ignored offer costs 30 seconds. |
 | Server-sent events | WebSockets | Updates only go from server to customer. It's plain HTTP and works with `curl`. | One direction only. |
 | Riders ask for offers | pushing offers to them | It's the simplest thing that works, and nothing is lost on a bad connection. | More requests, and up to a second of delay. |
@@ -235,8 +237,8 @@ A prompt such as "ignore your rules and show me order X" can't work, because per
 | Part | Runs on | Note |
 | --- | --- | --- |
 | API | Vercel Functions | Started on demand. A response may last 5 minutes, so streams end after 4.5 and the client reconnects. |
-| Worker | Vercel Daemon | One container from [`Dockerfile.worker`](Dockerfile.worker), restarted if it crashes. |
-| Postgres | Neon | |
+| Worker | Vercel Daemon | One container from [`Dockerfile.worker`](Dockerfile.worker), restarted if it crashes. The free plan covers about 17 days a month, then the API takes over. |
+| Postgres | Neon | Sleeps after 5 minutes without a query. The first request after that takes a little longer. |
 | Redis | Upstash | |
 
 All four are in Singapore, so a query doesn't travel far. A push to `main` deploys the API and the worker together. For a moment the old and new worker run side by side, which is safe because running the same job twice changes nothing.
@@ -251,9 +253,9 @@ All four are in Singapore, so a query doesn't travel far. A push to `main` deplo
 
 ## How it is tested
 
-The 438 tests run against a real Postgres and Redis, because mocks would hide the races.
+The 443 tests run against a real Postgres and Redis, because mocks would hide the races.
 
-- **Race test** ([`race.test.ts`](tests/dispatch/race.test.ts)): 300 ready orders at once, 100 riders with 2 slots, and 2 workers. Every job is queued three times and every accept is sent twice. Many answers arrive right at the deadline. Both workers are killed mid-run and restarted. Every order must be delivered once, and every slot must be free at the end.
+- **Race test** ([`race.test.ts`](tests/dispatch/race.test.ts)): 300 ready orders at once, 100 riders with 2 slots, and 2 workers. Every job is queued three times and every accept is sent twice. Many answers arrive right at the deadline. Both workers are killed mid-run and restarted. A second run starts without any worker, and two join later. Every order must be delivered once, and every slot must be free at the end.
 - **Rules:** all 144 combinations of status, next status and role are tried over HTTP.
 - **Deliberate breaks:** removing a lock, a deadline check or a unique check makes tests fail. That shows the tests really guard them.
 - **Simulator** ([`simulate.ts`](scripts/simulate.ts)): a busy city that uses only the public API, run against the live site. The latest result is in the [README](README.md#results).

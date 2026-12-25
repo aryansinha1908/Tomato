@@ -8,6 +8,6 @@ import { announceOrderChanges } from './modules/tracking/tracking.channel.js';
 // Locally, src/api/main.ts starts the same app on a port.
 dispatchWhenReady();
 announceOrderChanges();
-const app: Express = createApp({ evalHooks: config.EVAL_HOOKS_ENABLED });
+const app: Express = createApp({ evalHooks: config.EVAL_HOOKS_ENABLED, dispatch: { backupSweep: true } });
 
 export default app;

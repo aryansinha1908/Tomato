@@ -11,7 +11,7 @@ import { serve } from '../helpers/server.js';
 // Real worker processes, a real queue and a real API, with offers that last 300 ms.
 const OFFER_TTL_MS = vi.hoisted(() => Number((process.env.OFFER_TTL_MS = '300')));
 
-const call = serve(createApp({ evalHooks: false }));
+const call = serve(createApp({ evalHooks: false, dispatch: { backupSweep: true } }));
 dispatchWhenReady();
 
 let workers: ChildProcess[] = [];
@@ -36,10 +36,14 @@ it('READY reaches the nearest rider, moves on when ignored, and the worker stops
   expect(await stopWorker(workers[0]!, 'SIGTERM')).toBe(0);
 });
 
-it('300 orders, 100 riders with 2 slots, 2 workers, and a crash: each order delivered once', async () => {
+// 300 orders, 100 riders with 2 slots. Each order must be delivered once.
+it.each([
+  { name: '2 workers that crash and restart', startWith: 2, changeAfter: 100 },
+  { name: 'no worker, so the API does its job, until 2 workers come back', startWith: 0, changeAfter: 200 },
+])('300 orders at once, with $name', async ({ startWith, changeAfter }) => {
   const RIDERS = 100;
   const ORDERS = 300;
-  workers = await Promise.all([startWorker(), startWorker()]);
+  workers = await Promise.all(Array.from({ length: startWith }, startWorker));
   const riders = await Promise.all(Array.from({ length: RIDERS }, (_, i) => riderAt(0.1 + (i / RIDERS) * 2.5)));
 
   // All READY at the same moment, spread over 3 restaurants.
@@ -92,6 +96,12 @@ it('300 orders, 100 riders with 2 slots, 2 workers, and a crash: each order deli
       await sleep(20);
     }
   };
+  const askApi = async () => {
+    while (delivered < ORDERS && Date.now() < deadline) {
+      await offersOf(riders[0]!); // makes the API sweep if no worker does
+      await sleep(50);
+    }
+  };
   const ride = async (rider: Actor) => {
     const busy: Promise<void>[] = [];
     while (delivered < ORDERS && Date.now() < deadline) {
@@ -105,18 +115,18 @@ it('300 orders, 100 riders with 2 slots, 2 workers, and a crash: each order deli
     await Promise.all(busy);
   };
 
-  const crash = async () => {
-    while (delivered < ORDERS / 3 && Date.now() < deadline) await sleep(10);
+  const changeWorkers = async () => {
+    while (delivered < changeAfter && Date.now() < deadline) await sleep(10);
     await Promise.all(workers.map((w) => stopWorker(w, 'SIGKILL'))); // jobs die half done
     workers = await Promise.all([startWorker(), startWorker()]);
     return delivered;
   };
 
-  const [deliveredAtCrash] = await Promise.all([crash(), readOffers(), ...riders.map(ride)]);
-  console.log({ delivered, deliveredAtCrash, offers: seen.size, ...outcomes });
+  const [deliveredAtChange] = await Promise.all([changeWorkers(), readOffers(), askApi(), ...riders.map(ride)]);
+  console.log({ startWith, delivered, deliveredAtChange, offers: seen.size, ...outcomes });
 
   expect(delivered).toBe(ORDERS);
-  expect(deliveredAtCrash, 'the crash happened mid-run').toBeLessThan(ORDERS);
+  expect(deliveredAtChange, 'the change happened mid-run').toBeLessThan(ORDERS);
   expect([...winners.values()].filter((w) => w.size !== 1)).toEqual([]);
   const { rows } = await pool.query('SELECT status, count(*)::int AS n FROM orders GROUP BY status');
   expect(rows).toEqual([{ status: 'DELIVERED', n: ORDERS }]);

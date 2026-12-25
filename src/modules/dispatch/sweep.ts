@@ -8,8 +8,8 @@ import { closeOffer, offerToBest, radiusKm } from './dispatch.service.js';
 const LONG_WAIT = "interval '15 minutes'";
 
 /**
- * Runs every second. Orders waiting for over 15 minutes are included only with `longWaits`,
- * which the worker sets every 30 seconds: they are still retried, but can't slow down the rest.
+ * Runs every second (see sweep.turns.ts). Orders waiting for over 15 minutes are included only with
+ * `longWaits`, every 30 seconds: they are still retried, but can't slow down the rest.
  */
 export async function sweep({ longWaits }: { longWaits: boolean }): Promise<void> {
   await closeOverdueOffers();

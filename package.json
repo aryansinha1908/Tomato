@@ -20,6 +20,7 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@vercel/functions": "^4.0.8",
     "bcrypt": "^6.0.0",
     "bullmq": "^6.9.0",
     "express": "^5.3.0",
