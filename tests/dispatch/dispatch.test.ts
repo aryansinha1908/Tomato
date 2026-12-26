@@ -3,7 +3,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
 import { closeOffer, dispatch, expire } from '../../src/modules/dispatch/dispatch.service.js';
-import { repairSlots, sweep } from '../../src/modules/dispatch/sweep.js';
+import { acceptOffer } from '../../src/modules/dispatch/offer.service.js';
+import { isWorkLeftUndone, repairSlots, sweep } from '../../src/modules/dispatch/sweep.js';
 import { expectConsistent, reset, riderAt } from '../helpers/dispatch.js';
 import { type Actor, eventTypes, makeOrder, makeUser, slotsUsed } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
@@ -29,7 +30,7 @@ const riderOf = async (orderId: string) =>
 async function offered(rider: Actor) {
   const order = await makeOrder('READY');
   expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: rider.id });
-  const [offer] = await offersOf(rider);
+  const offer = (await offersOf(rider)).find((o) => o.order_id === order.id);
   return { order, offerId: offer!.offer_id };
 }
 
@@ -227,7 +228,7 @@ describe('races', () => {
 });
 
 describe('sweep', () => {
-  const run = () => sweep({ longWaits: false });
+  const run = () => sweep({ thorough: false });
 
   it('offers a waiting order once a slot frees', async () => {
     const rider = await riderAt(1, { capacity: 1 });
@@ -284,11 +285,11 @@ describe('sweep', () => {
   it('an order waiting 16 minutes is reported to ops once, and still offered', async () => {
     const order = await makeOrder('READY');
     await readySince(order.id, 16 * 60);
-    await sweep({ longWaits: true });
-    await sweep({ longWaits: true });
+    await sweep({ thorough: true });
+    await sweep({ thorough: true });
     expect(await eventTypes(order.id)).toEqual(['NO_RIDER_AVAILABLE']);
     const rider = await riderAt(1);
-    await sweep({ longWaits: true });
+    await sweep({ thorough: true });
     expect(await offersOf(rider)).toMatchObject([{ offer_id: expect.any(String), order_id: order.id }]);
   });
 
@@ -350,15 +351,13 @@ describe('riders who say no, go home or stop looking', () => {
     expect(await dispatch(other.id)).toEqual({ result: 'offered', riderId: far.id });
   });
 
-  it('riders who let 3 offers run out are asked last', async () => {
+  it('whoever ignored an offer is asked after the others, until they take one', async () => {
     const endWaiting = () => pool.query("UPDATE orders SET status = 'CANCELLED' WHERE rider_id IS NULL");
     const [silent, awake] = [await riderAt(0.5, { capacity: 5 }), await riderAt(2)];
-    for (let i = 0; i < 3; i++) {
-      const { offerId } = await offered(silent);
-      await setDeadline(offerId, -1);
-      await closeOffer(offerId);
-      await endWaiting();
-    }
+    const { offerId } = await offered(silent);
+    await setDeadline(offerId, -1);
+    await closeOffer(offerId);
+    await endWaiting();
     expect(await dispatch((await makeOrder('READY')).id)).toEqual({ result: 'offered', riderId: awake.id });
   });
 
@@ -376,7 +375,7 @@ describe('fairness and safety of the sweep', () => {
     const [old, fresh] = [await makeOrder('READY'), await makeOrder('READY')];
     await readySince(old.id, 30);
     expect(await dispatch(fresh.id)).toEqual({ result: 'done' }); // the sweep's turn
-    await sweep({ longWaits: false });
+    await sweep({ thorough: false });
     expect(await offersOf(rider)).toMatchObject([{ order_id: old.id }]);
   });
 
@@ -387,12 +386,12 @@ describe('fairness and safety of the sweep', () => {
     // This rider's counter is wrong, so giving the slot back would make it negative, which Postgres refuses.
     await pool.query('UPDATE riders SET slots_used = 0 WHERE id = $1', [bad.rider.id]);
     const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
-    await sweep({ longWaits: false });
+    await sweep({ thorough: false });
     expect(logged).toHaveBeenCalled();
     expect(await eventTypes(bad.id)).toEqual([]);
     expect(await eventTypes(good.id)).toEqual(['OFFER_EXPIRED']);
     await repairSlots(); // counts again, and then the next sweep can close it
-    await sweep({ longWaits: false });
+    await sweep({ thorough: false });
     expect(await eventTypes(bad.id)).toEqual(['OFFER_EXPIRED']);
     vi.restoreAllMocks();
   });
@@ -420,7 +419,7 @@ describe('fairness and safety of the sweep', () => {
     await pool.query("UPDATE orders SET placed_at = now() - interval '61 minutes' WHERE id = $1", [unpaid.id]);
     await pool.query("UPDATE orders SET accepted_at = now() - interval '181 minutes' WHERE id = $1", [cooking.id]);
     await pool.query("UPDATE orders SET ready_at = now() - interval '121 minutes' WHERE id = ANY($1::uuid[])", [[waiting.id, carried.id]]);
-    await sweep({ longWaits: true });
+    await sweep({ thorough: true });
     const read = async (id: string) => (await pool.query('SELECT status, refund_owed, cancel_reason FROM orders WHERE id = $1', [id])).rows[0];
     expect(await read(unpaid.id)).toEqual({ status: 'CANCELLED', refund_owed: 0, cancel_reason: 'It was not paid within an hour' });
     expect(await read(cooking.id)).toMatchObject({ status: 'CANCELLED', refund_owed: 240 });
@@ -431,12 +430,59 @@ describe('fairness and safety of the sweep', () => {
     vi.restoreAllMocks();
   });
 
+  it('food that waited for hours still goes before newer food', async () => {
+    const rider = await riderAt(1, { capacity: 1 });
+    const [old, fresh] = [await makeOrder('READY'), await makeOrder('READY')];
+    await readySince(old.id, 100 * 60);
+    await readySince(fresh.id, 5);
+    expect(await dispatch(fresh.id)).toEqual({ result: 'done' }); // not its turn
+    await sweep({ thorough: false });
+    expect(await offersOf(rider)).toMatchObject([{ order_id: old.id }]);
+  });
+
+  it('after two riders who did not answer, those who took an order today are asked first', async () => {
+    const [good, ...silent] = [await riderAt(2.5), await riderAt(0.1), await riderAt(0.2), await riderAt(0.3), await riderAt(0.4)];
+    const delivered = await makeOrder('DELIVERED');
+    await pool.query('UPDATE offers SET rider_id = $2, responded_at = now() WHERE order_id = $1', [delivered.id, good.id]);
+    const order = await makeOrder('READY');
+    for (const rider of silent.slice(0, 2)) {
+      expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: rider!.id });
+      await pool.query("UPDATE offers SET expires_at = now() WHERE order_id = $1 AND status = 'PENDING'", [order.id]);
+      await closeOffer((await pool.query("SELECT id FROM offers WHERE order_id = $1 AND status = 'PENDING'", [order.id])).rows[0].id);
+    }
+    expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: good.id });
+  });
+
+  it('health notices food without an offer, however long it waits, and orders nobody ends', async () => {
+    const order = await makeOrder('READY');
+    const isStuckAfter = async (minutes: number) => (await readySince(order.id, minutes * 60), isWorkLeftUndone());
+    expect([await isStuckAfter(0), await isStuckAfter(2), await isStuckAfter(100)]).toEqual([false, true, true]);
+    await pool.query("UPDATE orders SET status = 'PLACED', placed_at = now() - interval '65 minutes' WHERE id = $1", [order.id]);
+    expect(await isWorkLeftUndone()).toBe(false); // the sweep may be about to end it
+    await pool.query("UPDATE orders SET placed_at = now() - interval '71 minutes' WHERE id = $1", [order.id]);
+    expect(await isWorkLeftUndone()).toBe(true);
+  });
+
+  it('the alarm rings again if an order is still stuck an hour after someone closed the problem', async () => {
+    const logged = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const order = await makeOrder('PICKED_UP');
+    await pool.query("UPDATE orders SET promised_at = now() - interval '31 minutes' WHERE id = $1", [order.id]);
+    const open = async () => (await sweep({ thorough: true }), (await pool.query('SELECT id FROM problems WHERE resolved_at IS NULL')).rowCount);
+    expect(await open()).toBe(1);
+    await pool.query('UPDATE problems SET resolved_at = now()');
+    expect(await open()).toBe(0);
+    await pool.query("UPDATE problems SET resolved_at = now() - interval '61 minutes'");
+    expect(await open()).toBe(1);
+    expect(logged.mock.calls.filter(([word]) => word === 'ALERT:')).toHaveLength(2);
+    vi.restoreAllMocks();
+  });
+
   it('puts an order that is half an hour over its promise on the list of problems, once', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     const order = await makeOrder('PICKED_UP');
     await pool.query("UPDATE orders SET promised_at = now() - interval '31 minutes' WHERE id = $1", [order.id]);
-    await sweep({ longWaits: true });
-    await sweep({ longWaits: true });
+    await sweep({ thorough: true });
+    await sweep({ thorough: true });
     const { rows } = await pool.query('SELECT kind, order_id FROM problems');
     expect(rows).toEqual([{ kind: 'ORDER_STUCK', order_id: order.id }]);
     vi.restoreAllMocks();
@@ -477,9 +523,37 @@ describe('taking an order away from its rider', () => {
     expect((await unassign(order.id, rider)).status).toBe(409);
     expect((await cancel(order.id, order.admin)).status).toBe(409); // the rule of the brief
     const res = await unassign(order.id, order.admin);
-    expect(res.body).toMatchObject({ status: 'READY', rider_id: null, picked_up_at: null });
+    // The food is gone with the rider, so it isn't READY: nobody could pick it up. The kitchen makes it again.
+    expect(res.body).toMatchObject({ status: 'ACCEPTED', rider_id: null, picked_up_at: null, ready_at: null, remakes: 1 });
     expect(await slotsUsed(rider.id)).toBe(0);
     expect((await cancel(order.id, order.admin)).body).toMatchObject({ status: 'CANCELLED', refund_due: true, refund_owed: 240 });
+  });
+
+  it('if the food came back, another rider can take it at once', async () => {
+    const { rider, order } = await carried();
+    await pickUp(order.id, rider);
+    const next = await riderAt(2);
+    const res = await call('POST', `/api/orders/${order.id}/unassign`, { token: order.admin.token, body: { food_is_back: true } });
+    expect(res.body).toMatchObject({ status: 'READY', remakes: 0, picked_up_at: null });
+    expect(await dispatch(order.id)).toEqual({ result: 'offered', riderId: next.id });
+  });
+
+  it('whoever takes and gives back 5 orders in a day gets no more: each one showed them an address', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const rider = await riderAt(1);
+    for (let i = 0; i < 5; i++) {
+      const { order, offerId } = await offered(rider);
+      await accept(rider, offerId);
+      expect((await unassign(order.id, rider)).status).toBe(200);
+      await cancel(order.id, order.admin);
+    }
+    const order = await makeOrder('READY');
+    expect(await dispatch(order.id)).toEqual({ result: 'no_rider' });
+    expect((await pool.query("SELECT subject FROM problems WHERE kind = 'RIDER_GIVES_BACK'")).rows).toEqual([{ subject: rider.id }]);
+    // An admin who approves them again lifts it.
+    await call('POST', `/api/ops/users/${rider.id}/status`, { token: order.admin.token, body: { status: 'active' } });
+    expect(await dispatch(order.id)).toMatchObject({ result: 'offered' });
+    vi.restoreAllMocks();
   });
 
   it('nobody else can, and not without a rider', async () => {
@@ -487,5 +561,43 @@ describe('taking an order away from its rider', () => {
     for (const who of [order.customer, order.restaurant, await makeUser('rider')]) expect((await unassign(order.id, who)).status).toBe(403);
     expect((await unassign((await makeOrder('READY')).id, order.admin)).body.error.code).toBe('NO_RIDER_TO_REMOVE');
     expect((await unassign((await makeOrder('DELIVERED')).id, order.admin)).status).toBe(409);
+  });
+});
+
+describe('blocking an account', () => {
+  const block = async (who: Actor) =>
+    expect((await call('POST', `/api/ops/users/${who.id}/status`, { token: (await makeUser('admin')).token, body: { status: 'blocked' } })).status).toBe(200);
+  const read = async (id: string) => (await pool.query('SELECT status, rider_id, refund_owed FROM orders WHERE id = $1', [id])).rows[0];
+  beforeEach(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
+  afterEach(() => void vi.restoreAllMocks());
+
+  it('of a rider: what they have not picked up goes to others, and the rest to a person', async () => {
+    const rider = await riderAt(1, { capacity: 3 });
+    const [asked, coming, carrying] = [await offered(rider), await offered(rider), await offered(rider)];
+    for (const { offerId } of [coming, carrying]) await accept(rider, offerId);
+    await call('POST', `/api/orders/${carrying.order.id}/status`, { token: rider.token, body: { status: 'PICKED_UP' } });
+    await block(rider);
+    expect(await read(asked.order.id)).toMatchObject({ status: 'READY', rider_id: null });
+    expect(await read(coming.order.id)).toMatchObject({ status: 'READY', rider_id: null });
+    expect(await read(carrying.order.id)).toMatchObject({ status: 'PICKED_UP', rider_id: rider.id });
+    expect((await pool.query("SELECT order_id FROM problems WHERE kind = 'LEFT_BEHIND'")).rows).toEqual([{ order_id: carrying.order.id }]);
+    const next = await riderAt(2, { capacity: 3 });
+    expect(await dispatch(asked.order.id)).toEqual({ result: 'offered', riderId: next.id });
+  });
+
+  it('of a restaurant: nobody waits for food that never comes', async () => {
+    const [cooking, unpaid] = [await makeOrder('ACCEPTED'), await makeOrder('PLACED')];
+    await pool.query('UPDATE orders SET restaurant_id = $1 WHERE id = $2', [cooking.restaurant.id, unpaid.id]);
+    await block(cooking.restaurant);
+    expect(await read(cooking.id)).toMatchObject({ status: 'CANCELLED', refund_owed: 240 });
+    expect(await read(unpaid.id)).toMatchObject({ status: 'CANCELLED', refund_owed: 0 });
+  });
+
+  it('a rider who is blocked at that very moment cannot take an order any more', async () => {
+    const rider = await riderAt(1);
+    const { order, offerId } = await offered(rider);
+    await pool.query("UPDATE users SET status = 'blocked' WHERE id = $1", [rider.id]);
+    await expect(acceptOffer(rider.id, offerId)).rejects.toMatchObject({ code: 'ACCOUNT_BLOCKED' }); // past the check of the login
+    expect(await read(order.id)).toMatchObject({ rider_id: null });
   });
 });

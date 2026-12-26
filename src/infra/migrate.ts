@@ -12,6 +12,7 @@ export async function migrate(connectionString: string): Promise<string[]> {
   try {
     await client.connect();
     await client.query('BEGIN');
+    await client.query('SET LOCAL statement_timeout = 0'); // the limit is for the app. This may take longer
     // If two machines migrate at once, the second waits here.
     await client.query('SELECT pg_advisory_xact_lock(727001)');
     await client.query(`CREATE TABLE IF NOT EXISTS schema_migrations (

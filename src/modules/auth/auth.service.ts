@@ -2,10 +2,11 @@ import bcrypt from 'bcrypt';
 import type pg from 'pg';
 import { pool, tx } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
-import { forgetAddresses } from '../orders/privacy.js';
-import { forgetAccess } from './access.js';
+import { goOffline } from '../locations/location.store.js';
+import { forgetCustomer } from '../orders/privacy.js';
+import { forgetAccess, SHARED } from './access.js';
 import type { RegisterInput, Role, User } from './auth.schema.js';
-import { signToken } from './token.js';
+import { type AuthUser, signToken, TOKEN_HOURS } from './token.js';
 
 const HASH_ROUNDS = 10;
 const UNIQUE_VIOLATION = '23505';
@@ -76,18 +77,31 @@ export async function getUser(id: string): Promise<User> {
   return rows[0];
 }
 
+/** Makes this one token useless. The person stays logged in on other devices. */
+export async function logout(id: string, tokenId: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO logouts (token_id, user_id, expires_at) VALUES ($1, $2, now() + interval '${TOKEN_HOURS} hours') ON CONFLICT DO NOTHING`,
+    [tokenId, id],
+  );
+  forgetAccess(id);
+}
+
 /** Makes every token of this account useless, on all devices. */
-export async function logout(id: string): Promise<void> {
+export async function logoutEverywhere(id: string): Promise<void> {
   await pool.query('UPDATE users SET token_version = token_version + 1 WHERE id = $1', [id]);
   forgetAccess(id);
 }
 
+async function checkPassword(id: string, password: string): Promise<void> {
+  const { rows } = await pool.query<{ password_hash: string | null }>('SELECT password_hash FROM users WHERE id = $1', [id]);
+  if (!rows[0]?.password_hash || !(await bcrypt.compare(password, rows[0].password_hash))) {
+    throw new ApiError(401, 'INVALID_CREDENTIALS', 'The password is wrong');
+  }
+}
+
 /** Also logs out everywhere, in case someone else knew the old password. Returns a new token. */
 export async function changePassword(id: string, current: string, next: string) {
-  const { rows } = await pool.query<{ password_hash: string | null }>('SELECT password_hash FROM users WHERE id = $1', [id]);
-  if (!rows[0]?.password_hash || !(await bcrypt.compare(current, rows[0].password_hash))) {
-    throw new ApiError(401, 'INVALID_CREDENTIALS', 'The current password is wrong');
-  }
+  await checkPassword(id, current);
   const hash = await bcrypt.hash(next, HASH_ROUNDS);
   const changed = await pool.query<User & { token_version: number }>(
     `UPDATE users SET password_hash = $2, token_version = token_version + 1 WHERE id = $1 RETURNING ${USER}, token_version`,
@@ -102,9 +116,16 @@ export async function changePassword(id: string, current: string, next: string) 
  * Removes everything personal. The empty account stays, because the orders of others refer to it.
  * Not while something is still going on: someone is cooking, riding, or owes them money.
  */
-export async function deleteAccount(id: string): Promise<void> {
+export async function deleteAccount({ id, role }: AuthUser, password: string): Promise<void> {
+  await checkPassword(id, password);
   await tx(async (db) => {
-    await db.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [id]);
+    if (role === 'admin') {
+      // Locks every admin, so that the last two can't leave at the same moment, each thinking the other one stays.
+      const { rows } = await db.query<{ id: string }>(
+        `SELECT id FROM users WHERE role = 'admin' AND status = 'active' AND password_hash IS NOT NULL AND NOT ${SHARED} ORDER BY id FOR UPDATE`,
+      );
+      if (!rows.some((other) => other.id !== id)) throw new ApiError(409, 'LAST_ADMIN', 'You are the only admin. Make another one first');
+    } else await db.query('SELECT 1 FROM users WHERE id = $1 FOR UPDATE', [id]);
     const { rowCount } = await db.query(
       `SELECT 1 FROM orders
         WHERE (customer_id = $1 OR restaurant_id = $1 OR rider_id = $1)
@@ -112,7 +133,7 @@ export async function deleteAccount(id: string): Promise<void> {
       [id],
     );
     if (rowCount) throw new ApiError(409, 'ACCOUNT_BUSY', 'You still have an unfinished order or an open refund');
-    await forgetAddresses(db, 'customer_id = $1', [id]);
+    await forgetCustomer(db, id);
     await db.query(
       `UPDATE users SET name = 'Deleted account', email = NULL, password_hash = NULL, status = 'blocked',
               token_version = token_version + 1 WHERE id = $1`,
@@ -120,7 +141,16 @@ export async function deleteAccount(id: string): Promise<void> {
     );
   });
   forgetAccess(id);
+  if (role === 'rider') await goOffline(id).catch((err: Error) => console.error('Going offline:', err.message));
 }
+
+/** For admins: what happened to an account, and who did it. */
+export async function addAccountEvent(db: pg.ClientBase, userId: string, type: string, data: object, actorId: string): Promise<void> {
+  await db.query('INSERT INTO account_events (user_id, type, data, actor_id) VALUES ($1, $2, $3, $4)', [userId, type, data, actorId]);
+}
+
+/** Part of the hourly housekeeping: these tokens have run out by themselves. */
+export const forgetOldLogouts = (db: pg.Pool) => db.query('DELETE FROM logouts WHERE expires_at < now()');
 
 /** Sets the password of this account, or with null makes logging in impossible. False if there is no such account. */
 export async function setPassword(email: string, role: Role, password: string | null): Promise<boolean> {

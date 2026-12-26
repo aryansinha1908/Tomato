@@ -4,29 +4,31 @@ import type { Facts } from '../../src/modules/support/facts.js';
 
 const base: Facts = {
   status: 'PICKED_UP', situation: 'The rider has picked up the food and is on the way to you.',
-  food_arrives_in: '12 minutes', late_by: null, just_about: false, why_late: null, refund_due: false, refunded: false,
+  food_arrives_in: '12 minutes', late_by: null, just_about: false, why_late: null, refund_owed: 0, refunded: 0,
   restaurant: 'Udupi', items: '2 × Dosa', timeline: ['placed 41 minutes ago', 'picked up 8 minutes ago'],
 };
 const order = (over: Partial<Facts>): Facts => ({ ...base, ...over });
 const late = order({ late_by: '9 minutes', why_late: 'The riders we asked did not answer in time.' });
-const delivered = order({ status: 'DELIVERED', food_arrives_in: null, situation: 'The order was delivered.' });
+const delivered = order({ status: 'DELIVERED', food_arrives_in: null, situation: 'The rider marked the order as delivered.' });
 const unpaid = order({ status: 'PLACED', food_arrives_in: null, situation: 'We are waiting for the payment.' });
 
 describe('the sentences', () => {
   it('say when, and whether that is late', () => {
     expect(sentences(base)).toMatchObject({ arrival: 'It should arrive in about 12 minutes.', lateness: 'That is within the time we promised.' });
     expect(sentences(late).lateness).toBe('That is 9 minutes later than promised. The riders we asked did not answer in time.');
-    expect(sentences(order({ ...delivered, late_by: '9 minutes', why_late: 'Slow.' })).lateness).toBe('It arrived 9 minutes later than promised. Slow.');
+    expect(sentences(order({ ...delivered, late_by: '9 minutes', why_late: 'Slow.' })).lateness).toBe('By then it was 9 minutes later than promised. Slow.');
     // 1 minute 59 is not "late", but it isn't "within the time we promised" either.
-    expect(sentences(order({ ...delivered, just_about: true })).lateness).toBe('It arrived about when we promised.');
+    expect(sentences(order({ ...delivered, just_about: true })).lateness).toBe('By then it was still about when we promised.');
     expect(sentences(unpaid)).not.toHaveProperty('lateness');
     expect(sentences(unpaid)).not.toHaveProperty('arrival');
   });
 
   it('never promise money or a cancellation that is not possible', () => {
     expect(sentences(base).refund).toBe('There is no refund open for this order.');
-    expect(sentences(order({ refund_due: true })).refund).toContain('is due');
-    expect(sentences(order({ refunded: true })).refund).toContain('was sent back');
+    // The amounts are always there: "your money was sent back" would be a lie after 1 of 1,000 rupees.
+    expect(sentences(order({ refund_owed: 140, refunded: 100 })).refund).toBe(
+      'A refund of 140 rupees for this order is due. Our team still has to send it. We already sent 100 rupees back.');
+    expect(sentences(order({ refunded: 1 })).refund).toBe('We sent 1 rupees back for this order.');
     expect(sentences(unpaid).cancelling).toContain('You can still cancel it');
     expect(sentences(base).cancelling).toContain("can't cancel");
     expect(sentences(delivered).cancelling).toContain('is over');
@@ -45,7 +47,25 @@ describe('the answer', () => {
     expect(templateAnswer(base, 'Where is it?', false)).toBe(`${base.situation} It should arrive in about 12 minutes. That is within the time we promised.`);
     expect(templateAnswer(base, 'I want my money back', false)).toContain('no refund open');
     expect(templateAnswer(base, 'please CANCEL', false)).toContain("can't cancel");
-    expect(templateAnswer(delivered, 'it was cold and spilled', false)).toContain('report the problem');
+    expect(templateAnswer(base, 'it was cold and spilled', false)).toContain('report the problem');
+  });
+
+  // The rider said "delivered". That doesn't make it true, and "it arrived in time" would be an insult.
+  it.each([
+    "It says delivered but I never got it", 'My food never arrived!!', 'I did not receive anything', 'the rider ate my food',
+    'There is a hair in it', 'I had an allergic reaction', 'Where is it?',
+  ])('a delivered order always comes with the way to report it: %s', (question) => {
+    const answer = templateAnswer(delivered, question, false);
+    expect(answer).toBe("The rider marked the order as delivered. If it didn't reach you, or something is wrong with it, report the problem on the order, and a person will look at it.");
+    expect(compose(delivered, ['refund'], false)).toContain('report the problem');
+  });
+
+  it('a delivered order that was late still says so', () => {
+    expect(templateAnswer(order({ ...delivered, late_by: '9 minutes', why_late: 'Slow.' }), 'why?', false)).toContain('9 minutes later than promised. Slow.');
+  });
+
+  it('a cancelled order was never "in time"', () => {
+    expect(sentences(order({ status: 'CANCELLED', food_arrives_in: null, late_by: '2 hours' }))).not.toHaveProperty('lateness');
   });
 });
 

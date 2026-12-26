@@ -1,5 +1,7 @@
 import type pg from 'pg';
+import { isShared } from '../auth/access.js';
 import type { AuthUser } from '../auth/token.js';
+import { closeProblem, reportProblem } from '../ops/problems.js';
 import type { OrderStatus } from './order.schema.js';
 import { area } from './privacy.js';
 
@@ -18,6 +20,9 @@ export type OrderRow = {
   total: number;
   drop_lat: number;
   drop_lng: number;
+  pickup_lat: number; // copied from the restaurant when the order was placed, like prep_minutes
+  pickup_lng: number;
+  prep_minutes: number;
   idempotency_key: string;
   request_hash: string;
   promised_at: Date | null;
@@ -30,6 +35,8 @@ export type OrderRow = {
   delivered_at: Date | null;
   cancelled_at: Date | null;
   notes: string | null;
+  address: string | null;
+  remakes: number;
   cancel_reason: string | null;
   refund_owed: number;
   refunded: number;
@@ -75,21 +82,43 @@ export async function loadItems(db: Db, orderIds: string[]): Promise<Map<string,
 }
 
 /**
+ * Works out how much of the customer's money we still owe them: everything they paid, minus the price if they
+ * get the food for it, minus what was already sent back. Call it after anything that changes one of these.
+ * As long as something is owed, it is on the list of problems, so that somebody sends it.
+ */
+export async function settle(db: pg.ClientBase, orderId: string): Promise<OrderRow> {
+  const { rows } = await db.query<OrderRow>(
+    `UPDATE orders o SET refund_owed = least(2147483647, greatest(0,
+              (SELECT coalesce(sum(amount), 0) FROM payment_events WHERE order_id = o.id)
+              - CASE WHEN status <> 'CANCELLED' AND paid_at IS NOT NULL THEN total ELSE 0 END
+              - refunded))
+      WHERE id = $1 RETURNING *`,
+    [orderId],
+  );
+  const order = rows[0]!;
+  if (order.refund_owed > 0) {
+    await reportProblem('REFUND_DUE', { subject: orderId, orderId, data: { amount: order.refund_owed }, again: true }, db);
+  } else await closeProblem('REFUND_DUE', orderId, db);
+  return order;
+}
+
+/**
  * Orders as this user may see them. The exact address and the notes are for the people who need them:
- * the customer, admins, and the assigned rider until the order is over. Everyone else sees the area.
+ * the customer, admins, and the assigned rider until the order is over. Everyone else sees the area, also
+ * the demo admin, because the whole world can log in as them.
  * Internal columns such as the idempotency key stay hidden.
  */
 export async function viewOrders(db: Db, orders: OrderRow[], user: AuthUser) {
   const items = await loadItems(db, orders.map((o) => o.id));
-  const { rows } = await db.query<{ id: string; name: string; lat: number; lng: number }>(
-    'SELECT r.id, u.name, r.lat, r.lng FROM restaurants r JOIN users u ON u.id = r.id WHERE r.id = ANY($1::uuid[])',
-    [[...new Set(orders.map((o) => o.restaurant_id))]],
-  );
-  const shops = new Map(rows.map(({ id, ...shop }) => [id, shop]));
+  const { rows } = await db.query<{ id: string; name: string }>('SELECT id, name FROM users WHERE id = ANY($1::uuid[])', [
+    [...new Set(orders.map((o) => o.restaurant_id))],
+  ]);
+  const names = new Map(rows.map((r) => [r.id, r.name]));
+  const trusted = user.role === 'admin' && !(await isShared(user.id));
 
   return orders.map((o) => {
     const carriesIt = o.rider_id === user.id && (o.status === 'READY' || o.status === 'PICKED_UP');
-    const seesAll = user.role === 'admin' || o.customer_id === user.id || carriesIt;
+    const seesAll = trusted || o.customer_id === user.id || carriesIt;
     const drop = { lat: o.drop_lat, lng: o.drop_lng };
     return {
       id: o.id,
@@ -98,15 +127,17 @@ export async function viewOrders(db: Db, orders: OrderRow[], user: AuthUser) {
       customer_id: o.customer_id,
       restaurant_id: o.restaurant_id,
       rider_id: o.rider_id,
-      pickup: shops.get(o.restaurant_id)!,
+      pickup: { name: names.get(o.restaurant_id)!, lat: o.pickup_lat, lng: o.pickup_lng },
       drop: seesAll ? drop : area(drop),
       items: items.get(o.id)!,
       notes: seesAll || user.role === 'restaurant' ? o.notes : null,
+      address: seesAll ? o.address : null,
+      remakes: o.remakes,
       cancel_reason: o.cancel_reason,
       refund_due: o.refund_owed > 0,
       refund_owed: o.refund_owed,
       refunded: o.refunded,
-      promised_at: o.promised_at,
+      promised_at: seesAll || user.role === 'admin' ? o.promised_at : null, // others could work out the distance from it
       placed_at: o.placed_at,
       paid_at: o.paid_at,
       accepted_at: o.accepted_at,

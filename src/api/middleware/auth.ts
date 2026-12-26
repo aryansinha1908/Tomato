@@ -1,7 +1,7 @@
 import type { Request, RequestHandler, Response } from 'express';
-import { checkAccess, refuseShared } from '../../modules/auth/access.js';
+import { checkAccess, refusePending, refuseShared } from '../../modules/auth/access.js';
 import type { Role } from '../../modules/auth/auth.schema.js';
-import { type AuthUser, verifyTicket, verifyToken } from '../../modules/auth/token.js';
+import { type AuthUser, type TokenInfo, verifyTicket, verifyToken } from '../../modules/auth/token.js';
 import { ApiError } from '../../shared/errors.js';
 import { idParams, validate } from '../../shared/validation.js';
 import { limitUser } from './rate-limit.js';
@@ -9,7 +9,7 @@ import { limitUser } from './rate-limit.js';
 declare module 'express-serve-static-core' {
   interface Request {
     user?: AuthUser;
-    tokenVersion?: number;
+    login?: TokenInfo;
   }
 }
 
@@ -33,11 +33,11 @@ export const requireAuthOrTicket: RequestHandler = async (req, res, next) => {
   next();
 };
 
-async function letIn(req: Request, res: Response, { user, version }: { user: AuthUser; version: number }) {
+async function letIn(req: Request, res: Response, { user, ...login }: { user: AuthUser } & TokenInfo) {
   req.user = user;
-  req.tokenVersion = version;
+  req.login = login;
   limitUser(req, res);
-  await checkAccess(user.id, version, req.app.locals.testMode);
+  await checkAccess(user.id, login, req.app.locals.testMode);
 }
 
 /** The logged-in user. */
@@ -62,6 +62,12 @@ export const requireSelf: RequestHandler = (req, _res, next) => {
   if (id !== currentUser(req).id) {
     throw new ApiError(403, 'FORBIDDEN', 'You can only do this for your own account');
   }
+  next();
+};
+
+/** 403 while the account waits for its approval. */
+export const requireApproval: RequestHandler = async (req, _res, next) => {
+  await refusePending(currentUser(req).id);
   next();
 };
 

@@ -1,9 +1,10 @@
+import { createHash } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { EVERYTHING, takeLocal, takeShared } from '../../src/api/middleware/rate-limit.js';
 import { redis } from '../../src/infra/redis.js';
-import { makeUser } from '../helpers/fixtures.js';
+import { makeOrder, makeUser } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
 
 const call = serve(createApp({ evalHooks: false, support: { askModel: null } }));
@@ -75,7 +76,7 @@ describe('every request with a login', () => {
     expect((await me()).status).toBe(200);
     // Emptied a second from now, so it can't refill before the request below arrives.
     const soon = Date.now() + 1_000;
-    for (let i = 0; i < EVERYTHING.real.burst; i++) expect(takeLocal(`all:${id}`, EVERYTHING.real, soon)).toBe(0);
+    for (let i = 0; i < EVERYTHING.real.burst; i++) expect(takeLocal(`all:${id}`, EVERYTHING.real, { now: soon })).toBe(0);
     const refused = await me();
     expect(refused.status).toBe(429);
     expect(refused.headers.get('retry-after')).toBe('1');
@@ -100,5 +101,48 @@ describe('the bucket', () => {
     expect(wait).toBeLessThanOrEqual(100);
     await sleep(wait + 5);
     expect(await take(key)).toBe(0);
+  });
+});
+
+describe('what the second review found', () => {
+  let asked = 0;
+  const testMode = serve(createApp({ evalHooks: true, support: { askModel: async () => (asked++, 'NONE') } }));
+  const from = (ip: string) => ({ 'x-forwarded-for': ip });
+
+  it('the owner still gets in while someone guesses their password from many addresses', async () => {
+    const [email, password] = ['target@example.com', 'correct horse'];
+    await call('POST', '/api/auth/register', { body: { role: 'customer', name: 'Asha', email, password } });
+    const login = (guess: string, ip: string) => call('POST', '/api/auth/login', { body: { email, password: guess }, headers: from(ip) });
+    const account = createHash('sha256').update(email).digest('base64url');
+    await takeShared(`account:${account}`, { burst: 200, perMinute: 60 }, 200); // what 200 guesses from other addresses leave
+    const guesses = [];
+    for (let i = 0; i < 6; i++) guesses.push(await login('a guess', '198.51.100.1'));
+    expect(count(guesses, 429)).toBeGreaterThanOrEqual(1); // 3 tries, plus the few the account got back meanwhile
+    expect((await login(password, '198.51.100.2')).status).toBe(200);
+  });
+
+  it('creating test users is counted per user, not per call', async () => {
+    const make = (riders: number, ip: string) =>
+      testMode('POST', '/api/eval/actors', { body: { riders, restaurants: 0, customers: 0, near: { lat: 12.97, lng: 77.59 }, rider_capacity: 2 }, headers: from(ip) });
+    await takeShared('actors:203.0.113.77', { burst: 12_000, perMinute: 200 }, 11_990);
+    expect((await make(5, '203.0.113.77')).status).toBe(201);
+    expect((await make(500, '203.0.113.77')).status).toBe(429);
+    expect((await make(5, '203.0.113.78')).status).toBe(201);
+  });
+
+  it('when an address has used up its share of the AI, it still gets the standard answers', async () => {
+    const { customer } = await makeOrder('ACCEPTED');
+    const question = (ip: string) => testMode('POST', '/api/support/ask', { token: customer.token, body: { question: 'Where is it?' }, headers: from(ip) });
+    await takeShared('ai:203.0.113.88', { burst: 100, perMinute: 0.1 }, 100);
+    expect((await question('203.0.113.88')).body.source).toBe('template');
+    expect(asked).toBe(0);
+    await question('203.0.113.89');
+    expect(asked).toBe(1);
+  });
+
+  it('reports have a limit of their own', async () => {
+    const { id, customer } = await makeOrder('DELIVERED');
+    const all = await times(8, () => call('POST', `/api/orders/${id}/report`, { token: customer.token, body: { message: 'Cold' } }));
+    expect([count(all, 202), count(all, 429)]).toEqual([5, 3]);
   });
 });

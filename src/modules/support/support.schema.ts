@@ -7,7 +7,7 @@ export const askBody = z.object({
   question: z.string().trim().min(1).max(500),
   order_id: id.optional().meta({ description: 'Leave it out to ask about your current order' }),
   ai: z.boolean().default(true).meta({
-    description: 'false: your question is not sent to Google Gemini, and the answer is a standard one',
+    description: 'Your question goes to Google Gemini as you wrote it, without emails and phone numbers. So leave out names and illnesses, or send false: then nothing goes to Google, and you get a standard answer',
   }),
 });
 export type AskInput = z.output<typeof askBody>;

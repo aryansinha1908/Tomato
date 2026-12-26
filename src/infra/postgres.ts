@@ -1,12 +1,16 @@
 import pg from 'pg';
 import { config } from '../config/index.js';
+import { isOutage } from './outage.js';
 
 // A pool keeps a few connections open and shares them, because opening one is slow.
 export const pool = new pg.Pool({
   connectionString: config.DATABASE_URL,
   max: 10,
   connectionTimeoutMillis: 5_000,
-  query_timeout: 10_000, // a query that hangs fails, instead of holding one of the 10 connections forever
+  keepAlive: true,
+  // A query that hangs fails, instead of holding one of the 10 connections forever. Postgres itself stops after
+  // 10 seconds (see migration 005), so this is for connections that died without a sign.
+  query_timeout: 11_000,
 });
 
 // Without this handler, a dropped idle connection would crash the process.
@@ -19,23 +23,48 @@ const BEGIN = `BEGIN;
   SET LOCAL lock_timeout = '5s';
   SET LOCAL idle_in_transaction_session_timeout = '10s'`;
 
-/** Runs fn in one transaction: everything in it is saved, or nothing is. */
-export async function tx<T>(fn: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+const BEGIN_MS = 3_000;
+const onLost = (err: Error) => console.error('Postgres:', err.message);
+
+/**
+ * Takes a connection and starts a transaction on it. A connection can die without a sign, for example when a
+ * network device forgets it. Then BEGIN gets no answer, so we throw that connection away and try the next one.
+ */
+async function begin(attempt = 1): Promise<pg.PoolClient> {
   const db = await pool.connect();
   // The pool listens for errors only while it holds the connection. Without this, losing it here would crash
   // the process. The next query fails anyway, so there is nothing more to do.
-  const onLost = (err: Error) => console.error('Postgres:', err.message);
   db.on('error', onLost);
   try {
-    await db.query(BEGIN);
+    await db.query({ text: BEGIN, query_timeout: BEGIN_MS } as pg.QueryConfig);
+    return db;
+  } catch (err) {
+    giveBack(db, true);
+    if (attempt >= 3) throw err;
+    return begin(attempt + 1);
+  }
+}
+
+/** A broken connection is closed. The next request would only wait for it in vain. */
+function giveBack(db: pg.PoolClient, broken: boolean): void {
+  db.off('error', onLost);
+  db.release(broken);
+}
+
+/** Runs fn in one transaction: everything in it is saved, or nothing is. */
+export async function tx<T>(fn: (db: pg.PoolClient) => Promise<T>): Promise<T> {
+  const db = await begin();
+  let broken = false;
+  try {
     const result = await fn(db);
     await db.query('COMMIT');
     return result;
   } catch (err) {
-    await db.query('ROLLBACK').catch(() => {}); // the connection may already be gone
+    // A query without an answer means that there won't be one to ROLLBACK either.
+    broken = isOutage(err) && !(err as { code?: string }).code;
+    if (!broken) await db.query('ROLLBACK').catch(() => (broken = true));
     throw err;
   } finally {
-    db.off('error', onLost);
-    db.release();
+    giveBack(db, broken);
   }
 }

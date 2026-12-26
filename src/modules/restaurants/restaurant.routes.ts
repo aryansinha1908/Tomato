@@ -19,19 +19,19 @@ restaurantRoutes.get('/api/restaurants', requireAuth, async (req, res) => {
 });
 
 restaurantRoutes.get('/api/restaurants/:id', requireAuth, async (req, res) => {
-  res.json(await getRestaurant(validate(idParams, req.params).id));
+  res.json(await getRestaurant(validate(idParams, req.params).id, currentUser(req)));
 });
 
 restaurantRoutes.get('/api/restaurants/:id/menu', requireAuth, async (req, res) => {
   const { id } = validate(idParams, req.params);
-  res.json({ items: await listMenu(id, currentUser(req).id === id) });
+  res.json({ items: await listMenu(id, currentUser(req)) });
 });
 
 // A restaurant edits only itself and its own menu.
 const owner: RequestHandler[] = [requireAuth, requireRole('restaurant'), requireSelf];
 
 restaurantRoutes.patch('/api/restaurants/:id', ...owner, requireOwnAccount, async (req, res) => {
-  res.json(await changeRestaurant(currentUser(req).id, validate(restaurantChange, req.body)));
+  res.json(await changeRestaurant(currentUser(req), validate(restaurantChange, req.body), req.app.locals.testMode));
 });
 
 restaurantRoutes.post('/api/restaurants/:id/menu', ...owner, async (req, res) => {

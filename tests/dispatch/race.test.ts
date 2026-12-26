@@ -11,7 +11,7 @@ import { serve } from '../helpers/server.js';
 // Real worker processes, a real queue and a real API, with offers that last 300 ms.
 const OFFER_TTL_MS = vi.hoisted(() => Number((process.env.OFFER_TTL_MS = '300')));
 
-const call = serve(createApp({ evalHooks: false, dispatch: { backupSweep: true } }));
+const call = serve(createApp({ evalHooks: false, backupSweep: true }));
 dispatchWhenReady();
 
 // These riders send no positions on their way, so each delivery alerts the admins. Not worth 600 lines here.

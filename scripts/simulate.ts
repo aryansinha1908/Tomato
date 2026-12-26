@@ -26,7 +26,7 @@ const PING_MS = 5_000;
 const POLL_MS = 1_000;
 const METRES_PER_S = 200; // 720 km/h, about 30 times faster than a real scooter, so a delivery takes seconds
 const DISTRICTS = 5; // restaurants stand in this many places, up to 2 km from the centre
-const DRAIN_MS = 100_000; // how long to wait for the last orders: an ignored offer costs 30 s
+const DRAIN_MS = 180_000; // the longest wait for the last orders: an ignored offer costs 30 s, and some have three in a row
 const TRACKED = Math.min(30, ORDERS); // orders whose customer watches the live stream
 
 type Point = { lat: number; lng: number };

@@ -1,5 +1,6 @@
 import { pool, tx } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
+import { checkStillActive } from '../auth/access.js';
 import { goOffline } from '../locations/location.store.js';
 import { metresBetween } from '../orders/eta.js';
 import { addEvent, lockOrder, type OrderRow, releaseSlot, viewOrder } from '../orders/order.queries.js';
@@ -12,12 +13,11 @@ export async function listOffers(riderId: string) {
     offer_id: string; order_id: string; expires_at: Date; distance_m: number | null; items: number;
     restaurant_id: string; name: string; lat: number; lng: number; drop_lat: number; drop_lng: number;
   }>(
-    `SELECT f.id AS offer_id, f.order_id, f.expires_at, f.distance_m, o.restaurant_id, u.name, r.lat, r.lng,
+    `SELECT f.id AS offer_id, f.order_id, f.expires_at, f.distance_m, o.restaurant_id, u.name, o.pickup_lat AS lat, o.pickup_lng AS lng,
             o.drop_lat, o.drop_lng, (SELECT sum(qty)::int FROM order_items WHERE order_id = o.id) AS items
        FROM offers f
        JOIN orders o ON o.id = f.order_id
-       JOIN restaurants r ON r.id = o.restaurant_id
-       JOIN users u ON u.id = r.id
+       JOIN users u ON u.id = o.restaurant_id
       WHERE f.rider_id = $1 AND f.status = 'PENDING' AND f.expires_at > clock_timestamp() ORDER BY f.created_at`,
     [riderId],
   );
@@ -61,6 +61,7 @@ export async function acceptOffer(riderId: string, offerId: string) {
         : new ApiError(409, 'OFFER_EXPIRED', 'This offer is no longer open');
     }
 
+    await checkStillActive(db, riderId); // not blocked or deleted at this very moment
     // The slot was already reserved when the offer was sent.
     const { rows } = await db.query<OrderRow>(
       `UPDATE orders SET rider_id = $2, assigned_at = clock_timestamp()
@@ -103,7 +104,8 @@ export async function declineOffer(riderId: string, offerId: string): Promise<st
 
 /** The rider stops work: no new offers, and the open ones go to others. Orders they accepted stay theirs. */
 export async function stopWork(riderId: string): Promise<string[]> {
-  await goOffline(riderId); // first, or the same rider could be asked again
+  // First, or the same rider could be asked again. Without Redis nobody is asked anyway, so go on.
+  await goOffline(riderId).catch((err: Error) => console.error('Going offline:', err.message));
   const { rows } = await pool.query<{ id: string }>("SELECT id FROM offers WHERE rider_id = $1 AND status = 'PENDING'", [riderId]);
   const orders: string[] = [];
   for (const offer of rows) {

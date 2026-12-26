@@ -2,7 +2,7 @@ import type { OrderStatus } from './order.schema.js';
 
 export type OrderChange = {
   orderId: string;
-  from: OrderStatus;
+  from: OrderStatus | null; // null: it was just placed
   to: OrderStatus;
   actorId: string | null;
   at: Date;

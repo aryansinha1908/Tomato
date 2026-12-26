@@ -270,15 +270,22 @@ async function follow(id) {
   const mine = (stream = new AbortController());
   while (!mine.signal.aborted) {
     if (document.hidden) return; // starts again when someone looks (see visibilitychange)
+    let waitMs = 1_000;
     try {
       const res = await fetch(`/api/orders/${id}/track`, { headers: { authorization: `Bearer ${city.customer.token}` }, signal: mine.signal });
-      if (res.status !== 200) return;
+      if (res.status === 429 || res.status >= 500) { // busy, or the database is waking up
+        await sleep(1_000 * Number(res.headers.get('retry-after') ?? 3));
+        continue;
+      }
+      if (res.status !== 200) return; // over, or not ours
       let text = '';
       for await (const chunk of res.body.pipeThrough(new TextDecoderStream())) {
         const messages = (text + chunk).split('\n\n');
         text = messages.pop();
         for (const message of messages) {
-          const data = message.split('\n').find((line) => line.startsWith('data: '));
+          const lines = message.split('\n');
+          const data = lines.find((line) => line.startsWith('data: '));
+          waitMs = Number(lines.find((line) => line.startsWith('retry: '))?.slice(7) ?? waitMs);
           if (!data || mine.signal.aborted) continue;
           const before = live?.status;
           live = JSON.parse(data.slice(6));
@@ -291,7 +298,7 @@ async function follow(id) {
     } catch {
       // Offline, or we chose another order: the loop condition decides.
     }
-    await sleep(1_000);
+    await sleep(waitMs);
   }
 }
 
@@ -359,12 +366,35 @@ async function loadOffers() {
 // ---------- once a second ----------
 
 let ticks = 0;
+const MOST_PLAYED = 10; // then Autopilot stops, so that a forgotten tab doesn't fill the free database
+let played = 0;
+let quietTicks = 0;
+
+/** Autopilot also plays the customer and the bank: it pays what isn't paid, and orders again when all is delivered. */
+async function playCustomer() {
+  const stopWith = (message, good = false) => (($('autopilot').checked = false), notify(message, good));
+  for (const order of orders.filter((o) => o.status === 'PLACED')) {
+    const res = await pay(order);
+    if (res.error) return stopWith(res.error);
+  }
+  quietTicks = orders.some((o) => !isOver(o)) ? 0 : quietTicks + 1;
+  if (!quietTicks || (played && quietTicks < 4)) return; // a moment to see that it arrived
+  if (played++ >= MOST_PLAYED) return stopWith(`Autopilot played ${MOST_PLAYED} orders and stopped. Switch it on again for more.`, true);
+  $('restaurant').value = city.restaurants[Math.floor(Math.random() * city.restaurants.length)].id;
+  showMenu();
+  drop = toPlace({ x: Math.random() * 4000 - 2000, y: Math.random() * 2400 - 1200 });
+  const res = await placeOrder(1);
+  if (res?.error) return stopWith(res.error);
+  await loadOrders();
+}
+
 async function tick() {
   // Stops while the tab is hidden, to spare the free database and Redis plans.
   if (!city || blocked || document.hidden) return;
   if (ticks++ % 3 === 0 && orders.some((o) => !isOver(o))) await loadOrders();
   await loadOffers();
   if (autopilot()) {
+    await playCustomer();
     const cooked = orders.filter((o) => o.status === 'ACCEPTED' && restaurantOf(o) && Date.now() - Date.parse(o.accepted_at) > 4_000);
     await Promise.all([...cooked.map((o) => setStatus(restaurantOf(o), o, 'READY')), ...offers.map(accept)]);
     if (cooked.length || offers.length) await loadOrders();
@@ -385,8 +415,9 @@ async function loop() {
 
 async function checkHealth() {
   const res = await call('Server', 'GET', '/health', { quiet: true });
-  $('health').textContent = res.ok ? 'API, Postgres and Redis are up' : res.status ? `Postgres: ${res.body?.postgres}. Redis: ${res.body?.redis}` : 'The server does not answer';
-  $('health').className = res.ok ? '' : 'bad';
+  const stalled = res.ok && res.body.dispatch !== 'ok';
+  $('health').textContent = stalled ? 'The API is up, but nobody looks for riders' : res.ok ? 'API, Postgres and Redis are up' : res.status ? `Postgres: ${res.body?.postgres}. Redis: ${res.body?.redis}` : 'The server does not answer';
+  $('health').className = res.ok && !stalled ? '' : 'bad';
 }
 
 // ---------- drawing ----------
@@ -450,6 +481,7 @@ function nextActions(order) {
       ];
     case 'ACCEPTED':
       return [
+        order.remakes > 0 && h('p', { className: 'hint', textContent: 'The food got lost on the way, so it is cooked again.' }),
         actions(shop.name, button('restaurant', 'Food is ready', () => setStatus(shop, order, 'READY')), cancel(shop)),
         actions('Payments', button('quiet', 'Send the payment again', () => pay(order))),
       ];
@@ -517,7 +549,7 @@ function etaText(order) {
   return `Arrives in ${minutes(Date.parse(live.eta_at) - Date.now())}${late > 120_000 ? `, ${minutes(late)} later than promised` : ''}.${lost}`;
 }
 
-const statusText = { PLACED: 'Waiting for payment', ACCEPTED: 'Cooking', READY: 'Food ready', PICKED_UP: 'On the way', DELIVERED: 'Delivered', CANCELLED: 'Cancelled' };
+const statusText = { PLACED: 'Waiting for payment', ACCEPTED: 'With the restaurant', READY: 'Food ready', PICKED_UP: 'On the way', DELIVERED: 'Delivered', CANCELLED: 'Cancelled' };
 
 function draw() {
   if (!city) return;
@@ -609,6 +641,7 @@ $('map').onclick = (e) => {
   save();
   draw();
 };
+$('autopilot').onchange = () => (played = quietTicks = 0);
 $('secret').value = secret;
 $('secret').onchange = (e) => (secret = e.target.value.trim());
 $('first-city').onclick = $('new-city').onclick = (e) => startCity(e.currentTarget);

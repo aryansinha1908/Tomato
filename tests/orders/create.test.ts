@@ -273,9 +273,11 @@ describe('who sees the address', () => {
     await pool.query("UPDATE orders SET drop_lat = $2, drop_lng = $3, notes = 'Ring twice' WHERE id = ANY($1::uuid[])", [[old.id, recent.id, active.id], EXACT.lat, EXACT.lng]);
     await pool.query("UPDATE orders SET placed_at = now() - interval '31 days' WHERE id = ANY($1::uuid[])", [[old.id, active.id]]);
     await pool.query("INSERT INTO order_events (order_id, type, data) VALUES ($1, 'SUPPORT_ANSWERED', '{\"question\": \"I am ill\"}')", [old.id]);
+    await pool.query("UPDATE order_events SET created_at = now() - interval '31 days' WHERE order_id = $1", [old.id]);
     await forgetOldAddresses(pool);
     const { rows } = await pool.query('SELECT drop_lat, notes FROM orders WHERE id = ANY($1::uuid[]) ORDER BY array_position($1::uuid[], id)', [[old.id, recent.id, active.id]]);
-    expect(rows).toEqual([{ drop_lat: 12.98, notes: null }, { drop_lat: EXACT.lat, notes: 'Ring twice' }, { drop_lat: EXACT.lat, notes: 'Ring twice' }]);
+    // Also the one that never ended.
+    expect(rows).toEqual([{ drop_lat: 12.98, notes: null }, { drop_lat: EXACT.lat, notes: 'Ring twice' }, { drop_lat: 12.98, notes: null }]);
     expect((await pool.query('SELECT data FROM order_events WHERE order_id = $1', [old.id])).rows).toEqual([{ data: {} }]);
   });
 });
@@ -342,5 +344,94 @@ describe('reading orders', () => {
     expect(mine.body.orders.map((o: { id: string }) => o.id)).toEqual([second.body.id, first.body.id]);
     const shop = await call('GET', `/api/orders?status=placed`, { token: (await makeUser('restaurant')).token });
     expect(shop.body.orders).toEqual([]);
+  });
+});
+
+describe('what the second review found', () => {
+  it('two notes are both kept, and two different addresses are an error', async () => {
+    const { customer, body } = await setup();
+    const both = await place(customer, { ...body, notes: 'Ring twice', instructions: 'Peanut allergy!' });
+    expect(both.body.notes).toBe('Ring twice\nPeanut allergy!');
+    const res = await place(customer, { ...body, location: { lat: 12.9, lng: 77.5 } });
+    expect([res.status, res.body.error.details[0].path]).toEqual([400, 'drop']);
+    expect((await place(customer, { ...body, location: body.drop })).status).toBe(201); // twice the same is fine
+  });
+
+  it('the door: the customer and their rider see it, the kitchen never does', async () => {
+    const { customer, shop, body } = await setup();
+    const { id } = (await place(customer, { ...body, delivery_address: 'Flat 4B, code 1234' })).body;
+    const seenBy = async (who: Actor) => (await call('GET', `/api/orders/${id}`, { token: who.token })).body;
+    expect((await seenBy(customer)).address).toBe('Flat 4B, code 1234');
+    expect((await seenBy(shop)).address).toBeNull();
+    const rider = await makeUser('rider');
+    await pool.query("UPDATE orders SET status = 'READY', paid_at = now(), rider_id = $2, assigned_at = now(), promised_at = now() WHERE id = $1", [id, rider.id]);
+    expect(await seenBy(rider)).toMatchObject({ address: 'Flat 4B, code 1234', promised_at: expect.any(String) });
+    expect((await seenBy(shop)).promised_at).toBeNull(); // it would tell how far away the door is
+  });
+
+  it('a restaurant that moves or cooks slower does not change orders it already has', async () => {
+    const { customer, shop, body } = await setup();
+    const { id } = (await place(customer, body)).body;
+    await pool.query('UPDATE restaurants SET lat = 12.5, lng = 77.1, prep_minutes = 90 WHERE id = $1', [shop.id]);
+    expect((await call('GET', `/api/orders/${id}`, { token: customer.token })).body.pickup).toMatchObject({ lat: 12.97, lng: 77.59 });
+  });
+
+  it('every report is kept, and the customer sees the answer to it', async () => {
+    const order = await makeOrder('DELIVERED');
+    const path = `/api/orders/${order.id}/report`;
+    const list = async (who: Actor) => call('GET', `${path}s`, { token: who.token });
+    for (const message of ['It was cold', 'And the rider was rude', 'It was cold']) {
+      expect((await call('POST', path, { token: order.customer.token, body: { message } })).status).toBe(202);
+    }
+    const { rows } = await pool.query("SELECT id FROM problems WHERE order_id = $1 AND data->>'message' = 'It was cold'", [order.id]);
+    expect(rows).toHaveLength(1); // the same words are the same report
+    await call('POST', `/api/ops/problems/${rows[0].id}/resolve`, { token: order.admin.token, body: { note: 'A regular', reply: 'Sorry! You get 100 rupees back.' } });
+    expect((await list(order.customer)).body.reports).toEqual([
+      { message: 'And the rider was rude', sent_at: expect.any(String), closed_at: null, reply: null },
+      { message: 'It was cold', sent_at: expect.any(String), closed_at: expect.any(String), reply: 'Sorry! You get 100 rupees back.' },
+    ]);
+    expect((await list(await makeUser('customer'))).status).toBe(403);
+  });
+
+  it('forgetting an address also forgets what people wrote and what could tell the place', async () => {
+    const order = await makeOrder('DELIVERED');
+    await pool.query("UPDATE orders SET placed_at = now() - interval '31 days', promised_at = now(), address = 'Flat 4B', cancel_reason = 'I am ill' WHERE id = $1", [order.id]);
+    await call('POST', `/api/orders/${order.id}/report`, { token: order.customer.token, body: { message: 'I am ill' } });
+    await pool.query("UPDATE problems SET note = 'Is ill', reply = 'Get well' WHERE order_id = $1", [order.id]);
+    await forgetOldAddresses(pool); // the address now, and what is new after 30 days of its own
+    const read = async () => JSON.stringify((await pool.query('SELECT o.address, p.data, p.reply FROM orders o JOIN problems p ON p.order_id = o.id WHERE o.id = $1', [order.id])).rows);
+    expect(await read()).toBe('[{"address":null,"data":{"message":"I am ill"},"reply":"Get well"}]');
+    await pool.query("UPDATE problems SET created_at = now() - interval '31 days' WHERE order_id = $1", [order.id]);
+    await pool.query("UPDATE order_events SET created_at = now() - interval '31 days' WHERE order_id = $1", [order.id]);
+    await pool.query("INSERT INTO order_events (order_id, type, data, created_at) VALUES ($1, 'STATUS_CHANGED', '{\"to\": \"CANCELLED\", \"reason\": \"I am ill\"}', now() - interval '31 days')", [order.id]);
+    await forgetOldAddresses(pool);
+    const { rows } = await pool.query('SELECT to_jsonb(o) AS o, (SELECT jsonb_agg(p) FROM problems p WHERE order_id = o.id) AS p, (SELECT jsonb_agg(e) FROM order_events e WHERE order_id = o.id) AS e FROM orders o WHERE id = $1', [order.id]);
+    expect(JSON.stringify(rows)).not.toMatch(/ ill|Flat 4B|Get well/);
+    expect(rows[0].o).toMatchObject({ promised_at: null, address: null });
+    expect(rows[0].e).toContainEqual(expect.objectContaining({ type: 'STATUS_CHANGED', data: { to: 'CANCELLED' } }));
+  });
+
+  it('strange input is a 400 or is repaired, never a 500', async () => {
+    const { customer, body } = await setup();
+    const list = async (query: string) => (await call('GET', `/api/orders?${query}`, { token: customer.token })).status;
+    expect([await list('from=0000-01-01T00:00:00Z'), await list('to=9999-12-31T23:59:59Z'), await list('from=2026-01-01T00:00:00%2B23:59')]).toEqual([400, 400, 200]);
+    const half = await call('POST', '/api/orders', {
+      token: customer.token, headers: { 'idempotency-key': randomUUID() }, raw: JSON.stringify({ ...body, notes: 'X' }).replace('"X"', '"Half an emoji: \\ud83d"'),
+    });
+    expect([half.status, half.body.notes]).toEqual([201, 'Half an emoji: \ufffd']);
+  });
+
+  it('nobody can order at a restaurant, or with an account, that disappears in the same moment', async () => {
+    for (let round = 0; round < 10; round++) {
+      const { customer, shop, body } = await setup();
+      const admin = await makeUser('admin');
+      const [placed] = await Promise.all([
+        place(customer, body),
+        call('POST', `/api/ops/users/${shop.id}/status`, { token: admin.token, body: { status: 'blocked' } }),
+      ]);
+      if (placed.status !== 201) continue;
+      // It was a moment faster, so blocking the restaurant cancelled it.
+      expect((await call('GET', `/api/orders/${placed.body.id}`, { token: admin.token })).body.status).toBe('CANCELLED');
+    }
   });
 });

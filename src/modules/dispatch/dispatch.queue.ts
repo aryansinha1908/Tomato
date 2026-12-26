@@ -7,7 +7,7 @@ import { onOrderChange } from '../orders/order.events.js';
 // changes nothing, and the worker's sweep picks up whatever was lost.
 
 export const QUEUE = 'dispatch';
-export type Jobs = { dispatch: { orderId: string }; expire: { offerId: string } };
+export type Jobs = { dispatch: { orderId: string }; expire: { offerId: string }; wake: object };
 
 // The job should never run before the database agrees that the time is up.
 const EXPIRY_GRACE_MS = 250;
@@ -46,6 +46,12 @@ async function add<N extends keyof Jobs>(name: N, data: Jobs[N], delay = 0): Pro
 export const enqueueDispatch = (orderId: string) => add('dispatch', { orderId });
 export const enqueueExpiry = (offerId: string) => add('expire', { offerId }, config.OFFER_TTL_MS + EXPIRY_GRACE_MS);
 
-/** Looks for a rider as soon as an order is READY. The API calls this once, at startup. */
+/**
+ * Looks for a rider as soon as an order is READY. A new order only wakes the worker up: from now on, somebody
+ * has to watch it. The API calls this once, at startup.
+ */
 export const dispatchWhenReady = () =>
-  onOrderChange((change) => (change.to === 'READY' ? enqueueDispatch(change.orderId) : undefined));
+  onOrderChange((change) => {
+    if (change.to === 'READY') return enqueueDispatch(change.orderId);
+    return change.to === 'PLACED' ? add('wake', {}) : undefined;
+  });

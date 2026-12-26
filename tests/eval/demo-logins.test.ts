@@ -39,3 +39,45 @@ it('never turns an account someone else registered into a demo login', async () 
   await expect(demoLoginsOn()).rejects.toThrow('already exists');
   expect((await login('demo.admin@example.com')).status).toBe(401);
 });
+
+it('the next visitor finds the demo logins as they should be', async () => {
+  const { pool } = await import('../../src/infra/postgres.js');
+  await pool.query("DELETE FROM users WHERE email = 'demo.admin@example.com' AND role = 'customer'"); // from the test above
+  await pool.query("UPDATE users SET email = 'demo.admin@example.com' WHERE email = 'old.admin@example.com'");
+  await demoLoginsOn();
+  const session = async (role: string) => (await login(`demo.${role}@example.com`)).body as { user: { id: string }; token: string };
+  const [rider, shop, customer, admin] = [await session('rider'), await session('restaurant'), await session('customer'), await session('admin')];
+
+  // One visitor takes two orders and leaves.
+  const { makeOrder } = await import('../helpers/fixtures.js');
+  const left = [await makeOrder('READY', { offer: 'ACCEPTED' }), await makeOrder('PICKED_UP')];
+  const ids = left.map((o) => o.id);
+  await pool.query("UPDATE orders SET rider_id = $2, assigned_at = now() - interval '11 minutes' WHERE id = ANY($1::uuid[])", [ids, rider.user.id]);
+  await pool.query('UPDATE offers SET rider_id = $2 WHERE order_id = ANY($1::uuid[])', [ids, rider.user.id]);
+  await pool.query('UPDATE riders SET slots_used = 2 WHERE id = $1', [rider.user.id]);
+  await session('rider'); // the same visitor, who only logs in again
+  expect((await pool.query('SELECT status FROM orders WHERE id = ANY($1::uuid[]) ORDER BY status', [ids])).rows).toEqual([{ status: 'READY' }, { status: 'PICKED_UP' }]);
+  await pool.query("UPDATE orders SET assigned_at = now() - interval '31 minutes' WHERE id = ANY($1::uuid[])", [ids]);
+  await session('rider');
+  expect((await pool.query('SELECT status FROM orders WHERE id = ANY($1::uuid[])', [ids])).rows).toEqual([{ status: 'CANCELLED' }, { status: 'CANCELLED' }]);
+  expect((await pool.query('SELECT slots_used FROM riders WHERE id = $1', [rider.user.id])).rows).toEqual([{ slots_used: 0 }]);
+
+  // And fills the menu.
+  const path = `/api/restaurants/${shop.user.id}/menu`;
+  const added = (await call('POST', path, { token: shop.token, body: { name: 'Junk', price: 1 } })).body;
+  await pool.query("UPDATE menu_items SET created_at = now() - interval '2 hours' WHERE restaurant_id = $1", [shop.user.id]);
+  await session('restaurant');
+  const { items } = (await call('GET', path, { token: shop.token })).body;
+  expect(items.map((i: { name: string }) => i.name)).toEqual(['Filter coffee', 'Masala dosa']);
+  expect(items).not.toContainEqual(added);
+  expect((await call('DELETE', `${path}/${items[0].id}`, { token: shop.token })).body.error.code).toBe('SHARED_ACCOUNT');
+
+  // The whole world is this admin, so they don't see where people live.
+  const placed = await call('POST', '/api/orders', {
+    token: customer.token, headers: { 'idempotency-key': 'demo' },
+    body: { restaurant_id: shop.user.id, items: [{ menu_item_id: items[0].id }], drop: { lat: 12.9812, lng: 77.6034 }, address: 'Flat 4B', notes: 'Ring twice' },
+  });
+  expect(placed.status).toBe(201);
+  const seen = (await call('GET', `/api/orders/${placed.body.id}`, { token: admin.token })).body;
+  expect(seen).toMatchObject({ drop: { lat: 12.98, lng: 77.6 }, address: null, notes: null });
+});

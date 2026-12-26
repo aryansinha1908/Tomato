@@ -12,7 +12,7 @@
   <header>
     <h1>Tomato playground</h1>
     <p id="health" role="status">Checking the server…</p>
-    <label class="switch"><input type="checkbox" id="autopilot"> Autopilot</label>
+    <label class="switch" title="Orders, pays, cooks and delivers by itself"><input type="checkbox" id="autopilot"> Autopilot</label>
     <details class="menu">
       <summary>Settings</summary>
       <div>
@@ -28,7 +28,7 @@
 
   <section id="welcome" hidden>
     <h2>Set up a test city</h2>
-    <p>This registers a customer, 2 restaurants with menus and 3 riders through the real API. Then you place an order and play every part yourself, or switch on Autopilot and watch.</p>
+    <p>This registers a customer, 2 restaurants with menus and 3 riders through the real API. Then you place an order and play every part yourself. Or switch on Autopilot: it orders, pays, cooks and delivers while you watch.</p>
     <p>This is a public test server. Type nothing private: others can read orders here.</p>
     <button id="first-city" class="primary">Create the city</button>
   </section>
@@ -56,6 +56,7 @@
           <input id="question" value="Where is my order?" maxlength="500" aria-label="Question" required>
           <button class="customer">Ask</button>
         </form>
+        <p class="hint">Your question may go to Google Gemini, so write nothing private.</p>
         <div id="answer" aria-live="polite" hidden></div>
       </article>
     </aside>

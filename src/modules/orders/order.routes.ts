@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { currentUser, requireAuth, requireRole } from '../../api/middleware/auth.js';
-import { limitOrders } from '../../api/middleware/rate-limit.js';
+import { limitOrders, limitReports } from '../../api/middleware/rate-limit.js';
 import { ApiError } from '../../shared/errors.js';
 import { idParams, validate } from '../../shared/validation.js';
 import {
@@ -14,7 +14,7 @@ import {
   reportBody,
   statusBody,
 } from './order.schema.js';
-import { changeStatus, createOrder, getOrder, listOrders, removeRider, reportOrder } from './order.service.js';
+import { changeStatus, createOrder, getOrder, listOrders, listReports, removeRider, reportOrder } from './order.service.js';
 
 const keyHeader = z.object({ 'Idempotency-Key': idempotencyKey });
 
@@ -57,14 +57,18 @@ export function orderRoutes({ evalHooks }: { evalHooks: boolean }) {
 
   router.post('/api/orders/:id/unassign', requireAuth, requireRole('rider', 'admin'), async (req, res) => {
     const { id } = validate(idParams, req.params);
-    const { reason } = validate(removeRiderBody, req.body ?? {});
-    res.json(await removeRider(currentUser(req), id, reason));
+    res.json(await removeRider(currentUser(req), id, validate(removeRiderBody, req.body ?? {})));
   });
 
-  router.post('/api/orders/:id/report', requireAuth, requireRole('customer'), limitOrders, async (req, res) => {
+  router.post('/api/orders/:id/report', requireAuth, requireRole('customer'), limitReports, async (req, res) => {
     const { id } = validate(idParams, req.params);
     await reportOrder(currentUser(req), id, validate(reportBody, req.body).message);
     res.status(202).json({ received: true });
+  });
+
+  router.get('/api/orders/:id/reports', requireAuth, requireRole('customer'), async (req, res) => {
+    const { id } = validate(idParams, req.params);
+    res.json({ reports: await listReports(currentUser(req), id) });
   });
 
   return router;

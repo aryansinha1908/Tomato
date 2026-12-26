@@ -11,6 +11,6 @@ if (config.EVAL_HOOKS_ENABLED) {
 }
 dispatchWhenReady();
 announceOrderChanges();
-const app: Express = createApp({ evalHooks: config.EVAL_HOOKS_ENABLED, dispatch: { backupSweep: true } });
+const app: Express = createApp({ evalHooks: config.EVAL_HOOKS_ENABLED, backupSweep: true });
 
 export default app;

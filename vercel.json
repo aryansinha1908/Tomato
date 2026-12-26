@@ -2,6 +2,9 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "express",
   "regions": ["sin1"],
+  "schedules": {
+    "wake-the-safety-net": { "schedule": "7 * * * *", "path": "/health", "requestMethod": "GET" }
+  },
   "daemons": {
     "worker": {
       "root": ".",

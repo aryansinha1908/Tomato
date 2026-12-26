@@ -11,6 +11,7 @@ export type Trip = {
   pickup: Point;
   drop: Point;
 };
+type Rider = Point & { stop?: { since: number } }; // since when they have been standing still
 
 // Rough on purpose: a straight line, made 30% longer for real roads, at a steady 25 km/h.
 const ROAD_FACTOR = 1.3;
@@ -46,17 +47,23 @@ function stillS(planS: number, since: Date | null, now: number): number {
   return Math.max(AT_LEAST_S, Math.abs(planS - passedS));
 }
 
+/** A rider who has been standing for longer than a handover takes is stuck or waiting. We expect that long again. */
+function standingS(trip: Trip, rider: Rider, now: number): number {
+  const since = Math.max(rider.stop?.since ?? now, trip.assigned_at?.getTime() ?? 0, trip.picked_up_at?.getTime() ?? 0);
+  return Math.max(0, (now - since) / 1000 - HANDOVER_S);
+}
+
 /**
  * Seconds until the food arrives, or null once it has arrived or was cancelled.
  * `rider` is the assigned rider's position, or null if there is no rider or we don't know where they are.
  */
-export function secondsLeft(trip: Trip, rider: Point | null, now = Date.now()): number | null {
+export function secondsLeft(trip: Trip, rider: Rider | null, now = Date.now()): number | null {
   if (trip.status === 'DELIVERED' || trip.status === 'CANCELLED') return null;
   const lastLeg = rideS(trip.pickup, trip.drop) + HANDOVER_S;
   if (trip.status === 'PICKED_UP') {
-    return rider ? rideS(rider, trip.drop) + HANDOVER_S : stillS(lastLeg, trip.picked_up_at, now);
+    return rider ? rideS(rider, trip.drop) + HANDOVER_S + standingS(trip, rider, now) : stillS(lastLeg, trip.picked_up_at, now);
   }
-  if (rider) return rideS(rider, trip.pickup) + lastLeg;
+  if (rider) return rideS(rider, trip.pickup) + standingS(trip, rider, now) + lastLeg;
   if (trip.assigned_at) return stillS(REACH_RESTAURANT_S, trip.assigned_at, now) + lastLeg;
   if (trip.status === 'READY') return stillS(FIND_RIDER_S, trip.ready_at, now) + REACH_RESTAURANT_S + lastLeg;
   return stillS(trip.prep_minutes * 60, trip.accepted_at, now) + FIND_RIDER_S + REACH_RESTAURANT_S + lastLeg;

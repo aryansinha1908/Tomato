@@ -1,3 +1,4 @@
+import bcrypt from 'bcrypt';
 import jwt from 'jsonwebtoken';
 import { describe, expect, it } from 'vitest';
 import { createApp } from '../../src/api/app.js';
@@ -138,12 +139,14 @@ describe('ending a login', () => {
     expect(exp - iat).toBe(24 * 60 * 60);
   });
 
-  it('logging out ends every token of the account, on all devices', async () => {
+  it('logging out ends this login, and all of them if you ask for it', async () => {
     const [mine, other] = [await signUp(), await signUp()];
     const phone = (await login(mine.email, mine.password)).body.token;
     expect((await me(phone)).status).toBe(200);
     expect((await call('POST', '/api/auth/logout', { token: mine.token })).status).toBe(204);
-    expect([(await me(mine.token)).status, (await me(phone)).status, (await me(other.token)).status]).toEqual([401, 401, 200]);
+    expect([(await me(mine.token)).status, (await me(phone)).status]).toEqual([401, 200]); // the phone stays in
+    expect((await call('POST', '/api/auth/logout', { token: phone, body: { everywhere: true } })).status).toBe(204);
+    expect([(await me(phone)).status, (await me(other.token)).status]).toEqual([401, 200]);
     expect((await me((await login(mine.email, mine.password)).body.token)).status).toBe(200);
   });
 
@@ -166,8 +169,21 @@ describe('ending a login', () => {
     expect([(await login(email, password)).status, (await login(email, 'battery staple')).status]).toEqual([401, 200]);
   });
 
-  it.each(['password', 'Password1', '12345678', 'aaaaaaaaaa', 'qwerty123'])('refuses the password everyone tries first: %s', async (password) => {
+  it.each(['password', 'Password1', '12345678', 'aaaaaaaaaa', 'qwerty123', 'welcome1', 'admin@123', 'tomato2026', '1q2w3e4r', 'iloveyou!!', 'abcdefgh1'])('refuses the password everyone tries first: %s', async (password) => {
     expect((await register(customer({ password }))).status).toBe(400);
+  });
+
+  it('test mode refuses only the very first ones, because judges type such passwords', async () => {
+    const status = async (password: string, on = testMode) => (await on('POST', '/api/auth/register', { body: customer({ password }) })).status;
+    for (const password of ['Password123!', 'Test@1234', 'Admin@123']) expect([await status(password), await status(password, call)], password).toEqual([201, 400]);
+    expect(await status('password1')).toBe(400);
+    for (const password of ['R#48201957!', 'a1!2@3#4$5%', 'abc 98431 kite']) expect(await status(password, call), password).toBe(201);
+  });
+
+  it('a very long name is refused at once', async () => {
+    const start = performance.now();
+    expect((await register(customer({ name: 'a'.repeat(90_000) }))).status).toBe(400);
+    expect(performance.now() - start).toBeLessThan(1_000);
   });
 
   it('a blocked account stops working, also with an old token', async () => {
@@ -193,11 +209,17 @@ describe('ending a login', () => {
 });
 
 describe('deleting an account', () => {
+  /** The accounts of makeUser have none. */
+  const setPassword = async (userId: string) =>
+    pool.query('UPDATE users SET password_hash = $2 WHERE id = $1', [userId, await bcrypt.hash('correct horse', 4)]);
   it('removes who they are and where they live, and keeps the orders', async () => {
     const order = await makeOrder('DELIVERED');
     await pool.query("UPDATE users SET email = 'gone@example.com' WHERE id = $1", [order.customer.id]);
     await pool.query("UPDATE orders SET drop_lat = 12.9812, notes = 'Ring twice' WHERE id = $1", [order.id]);
-    expect((await call('DELETE', '/api/auth/me', { token: order.customer.token })).status).toBe(204);
+    await setPassword(order.customer.id);
+    const leave = (password?: string) => call('DELETE', '/api/auth/me', { token: order.customer.token, body: { password } });
+    expect([(await leave()).status, (await leave('a guess')).status]).toEqual([400, 401]); // a borrowed phone isn't enough
+    expect((await leave('correct horse')).status).toBe(204);
     const { rows } = await pool.query('SELECT u.name, u.email, o.drop_lat, o.notes, o.total FROM users u JOIN orders o ON o.customer_id = u.id WHERE o.id = $1', [order.id]);
     expect(rows).toEqual([{ name: 'Deleted account', email: null, drop_lat: 12.98, notes: null, total: 240 }]);
     expect((await call('GET', '/api/auth/me', { token: order.customer.token })).status).toBe(401);
@@ -206,8 +228,18 @@ describe('deleting an account', () => {
   it('not while something is going on, or money is owed', async () => {
     const [cooking, refund] = [await makeOrder('ACCEPTED'), await makeOrder('CANCELLED')];
     for (const who of [cooking.customer, cooking.restaurant, refund.customer]) {
-      expect((await call('DELETE', '/api/auth/me', { token: who.token })).body.error.code).toBe('ACCOUNT_BUSY');
+      await setPassword(who.id);
+      expect((await call('DELETE', '/api/auth/me', { token: who.token, body: { password: 'correct horse' } })).body.error.code).toBe('ACCOUNT_BUSY');
     }
+  });
+
+  it('not the last admin, also when the last two leave at the same moment', async () => {
+    await pool.query("UPDATE users SET password_hash = NULL WHERE role = 'admin'"); // those can't log in, so they don't count
+    const two = [await makeUser('admin'), await makeUser('admin')];
+    for (const { id } of two) await setPassword(id);
+    const leave = ({ token }: { token: string }) => call('DELETE', '/api/auth/me', { token, body: { password: 'correct horse' } });
+    const both = await Promise.all(two.map(leave));
+    expect(both.map((r) => r.body?.error?.code ?? r.status).sort()).toEqual([204, 'LAST_ADMIN']);
   });
 });
 
@@ -218,8 +250,8 @@ it('the public demo logins cannot be spoiled by one visitor', async () => {
   const [shop, admin] = [await token('restaurant'), await token('admin')];
   const refused = async (method: string, path: string, body?: object, who = shop.token) =>
     expect((await testMode(method, path, { token: who, body })).body.error?.code, path).toBe('SHARED_ACCOUNT');
-  await refused('POST', '/api/auth/logout');
-  await refused('DELETE', '/api/auth/me');
+  await refused('POST', '/api/auth/logout', { everywhere: true });
+  await refused('DELETE', '/api/auth/me', { password: DEMO_PASSWORD });
   await refused('POST', '/api/auth/password', { current: DEMO_PASSWORD, new: 'mine now, haha' });
   await refused('PATCH', `/api/restaurants/${shop.user.id}`, { accepting_orders: false });
   const victim = await makeUser('customer');

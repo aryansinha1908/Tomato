@@ -42,3 +42,26 @@ export async function createActors(input: ActorsInput) {
     customers: ids.customers.map(withToken('customer')),
   };
 }
+
+/**
+ * Part of the hourly housekeeping: test users who did nothing for a day are deleted, or they would fill the free
+ * database. Their tokens have run out by then. Those with an order, an offer or a menu stay.
+ */
+export async function deleteUnusedActors(db: pg.Pool): Promise<number> {
+  const { rowCount } = await db.query(
+    `WITH unused AS (
+       SELECT id FROM users u
+        WHERE is_test AND email IS NULL AND password_hash IS NULL AND status = 'active' AND created_at < now() - interval '25 hours'
+          AND NOT EXISTS (SELECT 1 FROM orders WHERE customer_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM orders WHERE restaurant_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM offers WHERE rider_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM menu_items WHERE restaurant_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM logouts WHERE user_id = u.id)
+          AND NOT EXISTS (SELECT 1 FROM account_events WHERE user_id = u.id)
+        LIMIT 5000),
+     riders AS (DELETE FROM riders WHERE id IN (SELECT id FROM unused)),
+     restaurants AS (DELETE FROM restaurants WHERE id IN (SELECT id FROM unused))
+     DELETE FROM users WHERE id IN (SELECT id FROM unused)`,
+  );
+  return rowCount ?? 0;
+}

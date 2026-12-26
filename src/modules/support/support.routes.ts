@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { currentUser, requireAuth, requireRole } from '../../api/middleware/auth.js';
-import { limitQuestions } from '../../api/middleware/rate-limit.js';
+import { mayAskAi, limitQuestions } from '../../api/middleware/rate-limit.js';
 import { config } from '../../config/index.js';
 import { validate } from '../../shared/validation.js';
 import { lateOrders } from './facts.js';
@@ -19,7 +19,9 @@ export function supportRoutes({ askModel = configured, timeoutMs = 8_000 }: Supp
 
   router.post('/api/support/ask', requireAuth, requireRole('customer'), limitQuestions, async (req, res) => {
     const input = validate(askBody, normalizeAskBody(req.body));
-    res.json(await answerQuestion(currentUser(req).id, input, askModel, timeoutMs));
+    // Everyone shares one daily quota at Google. An address that has used up its part gets the standard answers.
+    const model = askModel && input.ai && (await mayAskAi(req)) ? askModel : null;
+    res.json(await answerQuestion(currentUser(req).id, input, model, timeoutMs));
   });
 
   router.get('/api/ops/late-orders', requireAuth, requireRole('admin'), async (_req, res) => {

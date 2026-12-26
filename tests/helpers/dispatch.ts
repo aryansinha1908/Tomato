@@ -11,8 +11,14 @@ export const SHOP = { lat: 12.97, lng: 77.59 }; // where makeUser puts every res
 /** A rider who just pinged from `km` north of the restaurants. */
 export async function riderAt(km: number, { capacity = 2 } = {}) {
   const rider = await makeUser('rider', { capacity });
-  await savePing(rider.id, SHOP.lat + km / 111.32, SHOP.lng);
+  await savePing(rider.id, SHOP.lat + km / 111.32, SHOP.lng, { check: false });
   return rider;
+}
+
+/** Moves a rider's last sign into the past. */
+export async function silentFor(riderId: string, seconds: number) {
+  const last = JSON.parse((await redis.hget('riders:last', riderId))!);
+  await redis.hset('riders:last', riderId, JSON.stringify({ ...last, at: Date.now() - seconds * 1000 }));
 }
 
 /** Empties both databases, so no waiting order or online rider is left from the previous test. */

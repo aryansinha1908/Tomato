@@ -16,10 +16,10 @@ const connection = blockingRedis();
 const worker = new Worker(
   QUEUE,
   async (job: Job) => {
-    sweeper.wake();
+    sweeper.wake(); // for a job named "wake", that is all
     if (job.name === 'dispatch') await dispatch((job.data as Jobs['dispatch']).orderId);
     else if (job.name === 'expire') await expire((job.data as Jobs['expire']).offerId);
-    else throw new Error(`Unknown job: ${job.name}`);
+    else if (job.name !== 'wake') throw new Error(`Unknown job: ${job.name}`);
   },
   // drainDelay: how long to wait before asking an empty queue again. New jobs still arrive at once.
   // The default of 5 seconds would use up most of the free Redis quota while idle.

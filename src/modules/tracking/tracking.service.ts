@@ -2,11 +2,12 @@ import { pool } from '../../infra/postgres.js';
 import { subscribe } from '../../infra/pubsub.js';
 import { ApiError } from '../../shared/errors.js';
 import type { AuthUser } from '../auth/token.js';
-import { lastPosition, ONLINE_MS, type Position, riderChannel } from '../locations/location.store.js';
-import { metresBetween, secondsLeft, type Trip } from '../orders/eta.js';
+import { isOnline, lastPosition, type Position, riderChannel } from '../locations/location.store.js';
+import { rideS, secondsLeft, type Trip } from '../orders/eta.js';
 import type { OrderRow } from '../orders/order.queries.js';
 import type { OrderStatus } from '../orders/order.schema.js';
 import { isParty } from '../orders/transitions.js';
+import { isNearOtherHome, otherHomes } from './hiding.js';
 import { orderChannel } from './tracking.channel.js';
 import type { TrackEvent } from './tracking.schema.js';
 
@@ -20,11 +21,9 @@ export const isOver = (order: { status: OrderStatus }) =>
 
 /** The order now, and the last history entry it includes. One query, so the two always match. */
 export async function loadTracked(user: AuthUser, orderId: string): Promise<TrackedOrder> {
-  type Row = OrderRow & { lat: number; lng: number; prep_minutes: number; last_event: string };
-  const { rows } = await pool.query<Row>(
-    `SELECT o.*, r.lat, r.lng, r.prep_minutes,
-            (SELECT coalesce(max(id), 0) FROM order_events WHERE order_id = o.id) AS last_event
-       FROM orders o JOIN restaurants r ON r.id = o.restaurant_id WHERE o.id = $1`,
+  const { rows } = await pool.query<OrderRow & { last_event: string }>(
+    `SELECT o.*, (SELECT coalesce(max(id), 0) FROM order_events WHERE order_id = o.id) AS last_event
+       FROM orders o WHERE o.id = $1`,
     [orderId],
   );
   const row = rows[0];
@@ -39,7 +38,7 @@ export async function loadTracked(user: AuthUser, orderId: string): Promise<Trac
     assigned_at: row.assigned_at,
     picked_up_at: row.picked_up_at,
     prep_minutes: row.prep_minutes,
-    pickup: { lat: row.lat, lng: row.lng },
+    pickup: { lat: row.pickup_lat, lng: row.pickup_lng },
     drop: { lat: row.drop_lat, lng: row.drop_lng },
     lastEvent: row.last_event,
     viewer: user,
@@ -49,7 +48,7 @@ export async function loadTracked(user: AuthUser, orderId: string): Promise<Trac
 type HistoryRow =
   | { id: string; type: 'STATUS_CHANGED'; data: { to: OrderStatus }; created_at: Date }
   | { id: string; type: 'RIDER_ASSIGNED'; data: { rider_id: string }; created_at: Date }
-  | { id: string; type: 'RIDER_REMOVED'; data: object; created_at: Date };
+  | { id: string; type: 'RIDER_REMOVED'; data: { to?: OrderStatus }; created_at: Date };
 
 async function historyAfter(orderId: string, lastEvent: string): Promise<HistoryRow[]> {
   const { rows } = await pool.query<HistoryRow>(
@@ -70,26 +69,12 @@ function apply(order: TrackedOrder, entry: HistoryRow): void {
   } else if (entry.type === 'RIDER_ASSIGNED') {
     Object.assign(order, { rider_id: entry.data.rider_id, assigned_at: entry.created_at });
   } else {
-    Object.assign(order, { status: 'READY', rider_id: null, assigned_at: null, picked_up_at: null });
+    Object.assign(order, { status: entry.data.to ?? 'READY', rider_id: null, assigned_at: null, picked_up_at: null });
+    if (order.status === 'ACCEPTED') Object.assign(order, { accepted_at: entry.created_at, ready_at: null }); // cooked again
   }
 }
 
-const HOME_M = 300;
 const CHECK_HOMES_MS = 10_000;
-
-/**
- * Where else this rider delivers now, or just did. One rider carries food for several customers, and none
- * of them should see where the others live. Homes next to the viewer's own or to the restaurant don't count.
- */
-async function otherHomes(order: TrackedOrder): Promise<{ lat: number; lng: number }[]> {
-  const { rows } = await pool.query<{ lat: number; lng: number }>(
-    `SELECT drop_lat AS lat, drop_lng AS lng FROM orders
-      WHERE rider_id = $1 AND id <> $2
-        AND (status IN ('READY', 'PICKED_UP') OR (status = 'DELIVERED' AND delivered_at > now() - interval '10 minutes'))`,
-    [order.rider_id, order.id],
-  );
-  return rows.filter((home) => metresBetween(home, order.drop) > HOME_M && metresBetween(home, order.pickup) > HOME_M);
-}
 
 /** Lets a loop sleep until something happens. A ring while it is busy isn't lost: the next wait ends at once. */
 function makeBell() {
@@ -112,77 +97,88 @@ function makeBell() {
   };
 }
 
-type Output = { send: (event: TrackEvent, id?: string) => void; heartbeat: () => void };
+type Output = { send: (event: TrackEvent, id?: string) => void; heartbeat: () => Promise<void> };
 
 /** Sends the order's state, then every change, until it is over or `stop` fires. */
 export async function track(order: TrackedOrder, out: Output, stop: AbortSignal, heartbeatMs: number) {
   const bell = makeBell();
   stop.addEventListener('abort', bell.ring);
-  const live = { changed: false, moved: false, position: null as Position | null };
-  const homes = { checkedAt: 0, list: [] as { lat: number; lng: number }[] };
+  const live = { changed: false, moved: false, newest: null as Position | null };
+  const homes = { checkedAt: 0, list: [] as Awaited<ReturnType<typeof otherHomes>> };
   let unfollow = () => {};
   let stopListening = () => {};
+  // The position we work with, and whether the viewer may see it. A newer one may already wait in live.newest,
+  // but that one hasn't been checked yet.
+  let position: Position | null = null;
+  let hidden = false;
   let etaAt: number | null = null;
   let toldOnline = false;
+  let toldHidden = false;
 
-  const isOnline = () => live.position !== null && live.position.at > Date.now() - ONLINE_MS;
-  const estimate = () => {
-    // Where a rider was minutes ago says nothing about now. Then only the plan and the clock count.
-    const seconds = secondsLeft(order, isOnline() ? live.position : null);
-    return seconds === null ? null : Date.now() + seconds * 1000;
-  };
-  /** Not everyone may see where the rider is, all of the time. */
-  const isHidden = async () => {
-    const { position } = live;
-    if (!position || order.viewer.role === 'admin' || order.viewer.role === 'rider') return false;
-    if (order.viewer.role === 'restaurant') return order.status !== 'READY'; // only the way to the restaurant
-    if (Date.now() - homes.checkedAt > CHECK_HOMES_MS) {
-      homes.list = await otherHomes(order);
+  /** Not everyone may see where the rider is, all of the time. Call this before estimate() and tell(). */
+  const locate = async () => {
+    const newest = live.newest;
+    if (Date.now() - homes.checkedAt > CHECK_HOMES_MS && order.viewer.role !== 'admin' && order.viewer.role !== 'rider') {
+      homes.list = await otherHomes(order, order.viewer.role === 'customer' ? order.viewer.id : null);
       homes.checkedAt = Date.now();
     }
-    return homes.list.some((home) => metresBetween(home, position) < HOME_M);
+    position = newest;
+    if (!position || order.viewer.role === 'admin' || order.viewer.role === 'rider') hidden = false;
+    else if (order.viewer.role === 'customer') hidden = isNearOtherHome(position, homes.list, [order.pickup, order.drop]);
+    else hidden = order.status !== 'READY' || isNearOtherHome(position, homes.list, [order.pickup]); // only the way to the restaurant
   };
-  const tell = async (type: TrackEvent['type'], eventId?: string) => {
-    const location = (await isHidden()) ? null : live.position;
-    toldOnline = isOnline();
+  const estimate = () => {
+    // Where a rider was minutes ago says nothing about now. Then only the plan and the clock count.
+    const rider = !hidden && isOnline(position) ? position : null;
+    // The restaurant learns when the rider reaches it. The rest of the way would tell how far away the customer lives.
+    if (order.viewer.role === 'restaurant') return rider ? Date.now() + rideS(rider, order.pickup) * 1000 : null;
+    // While the rider is hidden, the estimate stays as it is: following them would give away where they are.
+    if (hidden && etaAt !== null && etaAt > Date.now()) return etaAt;
+    const seconds = secondsLeft(order, rider);
+    return seconds === null ? null : Date.now() + seconds * 1000;
+  };
+  const tell = (type: TrackEvent['type'], eventId?: string) => {
+    toldOnline = isOnline(position);
+    toldHidden = hidden;
     const event: TrackEvent = {
       type,
       order_id: order.id,
       status: order.status,
       rider_id: order.rider_id,
       rider_online: toldOnline,
-      location: location && { ...location, at: new Date(location.at).toISOString() },
+      location: hidden || !position ? null : { lat: position.lat, lng: position.lng, at: new Date(position.at).toISOString() },
       eta_seconds: etaAt === null ? null : Math.max(0, Math.round((etaAt - Date.now()) / 1000)),
       eta_at: etaAt === null ? null : new Date(etaAt).toISOString(),
     };
     out.send(event, eventId);
   };
   /** Only tells about an ETA that moved by a minute or more. Smaller steps are noise. */
-  const tellEta = async () => {
+  const tellEta = () => {
     const now = estimate();
     if (!now || !etaAt || Math.abs(now - etaAt) < 60_000) return;
     etaAt = now;
-    await tell('eta');
+    tell('eta');
   };
   const follow = async () => {
     unfollow();
     unfollow = () => {};
-    live.position = null;
+    live.newest = null;
     homes.checkedAt = 0;
     if (!order.rider_id) return;
     unfollow = subscribe(riderChannel(order.rider_id), (message) => {
-      live.position = JSON.parse(message) as Position;
+      live.newest = JSON.parse(message) as Position;
       live.moved = true;
       bell.ring();
     });
     const last = await lastPosition(order.rider_id).catch(() => null); // Redis down: go on without a position
-    live.position ??= last;
+    live.newest ??= isOnline(last) ? last : null;
   };
 
   try {
     await follow();
+    await locate();
     etaAt = estimate();
-    await tell('snapshot', order.lastEvent);
+    tell('snapshot', order.lastEvent);
     if (isOver(order)) return;
 
     const look = () => {
@@ -203,28 +199,31 @@ export async function track(order: TrackedOrder, out: Output, stop: AbortSignal,
           order.lastEvent = entry.id;
           apply(order, entry);
           if (entry.type !== 'STATUS_CHANGED') await follow();
+          await locate();
           etaAt = estimate();
-          await tell(entry.type === 'RIDER_ASSIGNED' ? 'assigned' : 'status', entry.id);
+          tell(entry.type === 'RIDER_ASSIGNED' ? 'assigned' : 'status', entry.id);
           if (isOver(order)) return; // customers can't keep watching the rider
           if (entry.type === 'RIDER_REMOVED' && order.viewer.role === 'rider') return; // not their order any more
         }
       }
 
-      if (live.moved) {
-        live.moved = false; // several pings while we were busy: only the latest matters
-        if (await isHidden()) await tellEta();
-        else {
+      const moved = live.moved; // several pings while we were busy: only the latest matters
+      live.moved = false; // before looking, so that a ping which comes in meanwhile gets its own turn
+      if (moved || beat) await locate();
+      if (moved) {
+        if (!hidden) {
           etaAt = estimate();
-          await tell('location');
-        }
-      } else if (beat && toldOnline && !isOnline()) {
-        await tell('rider_offline'); // keeps the last ETA for now: the rider may only be in a tunnel
-      } else if (beat && (!order.rider_id || isOnline() || (etaAt !== null && etaAt <= Date.now()))) {
+          tell('location');
+        } else if (!toldHidden) tell('eta'); // once, so that the app stops showing where the rider was
+        else tellEta();
+      } else if (beat && toldOnline && !isOnline(position)) {
+        tell('rider_offline'); // keeps the last ETA for now: the rider may only be in a tunnel
+      } else if (beat && (!order.rider_id || isOnline(position) || (etaAt !== null && etaAt <= Date.now()))) {
         // Time passes without news, such as a slow kitchen or a silent rider: the ETA has to move back.
-        await tellEta();
+        tellEta();
       }
       if (beat) {
-        out.heartbeat();
+        await out.heartbeat();
         nextBeat = Date.now() + heartbeatMs;
       }
     }

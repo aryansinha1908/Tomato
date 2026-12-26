@@ -1,7 +1,7 @@
 import { parseArgs } from 'node:util';
 
 // Sends rider positions at a fixed rate and reports how long the API takes to answer.
-// Needs EVAL_HOOKS_ENABLED=true. Each ping is 3 Redis commands, so use a local Redis, not the free Upstash one.
+// Needs EVAL_HOOKS_ENABLED=true. Each ping is 4 Redis commands, so use a local Redis, not the free Upstash one.
 const { values } = parseArgs({
   options: {
     url: { type: 'string', default: 'http://localhost:3000' },

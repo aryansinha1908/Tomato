@@ -1,6 +1,6 @@
 import { pool } from '../../infra/postgres.js';
 import { ApiError } from '../../shared/errors.js';
-import { withoutContacts } from '../../shared/text.js';
+import { quoted, withoutPrivate } from '../../shared/text.js';
 import { id as uuid } from '../../shared/validation.js';
 import { addEvent } from '../orders/order.queries.js';
 import { compose, numbered, ONLY_ORDERS, readChoice, SYSTEM, templateAnswer } from './answer.js';
@@ -22,9 +22,9 @@ const FIND_ORDER_TOOLS: Tool[] = [
 ];
 
 async function listOrders(customerId: string, givenId: string) {
-  const { rows } = await pool.query<{ id: string; restaurant: string; items: string; placed_at: Date }>(
+  const { rows } = await pool.query<{ id: string; restaurant: string; dishes: string[]; placed_at: Date }>(
     `SELECT o.id, u.name AS restaurant, o.placed_at,
-            (SELECT string_agg(qty || ' × ' || name, ', ' ORDER BY line_no) FROM order_items WHERE order_id = o.id) AS items
+            ARRAY(SELECT name FROM order_items WHERE order_id = o.id ORDER BY line_no LIMIT 5) AS dishes
        FROM orders o JOIN users u ON u.id = o.restaurant_id
       WHERE o.customer_id = $1 ORDER BY o.placed_at DESC LIMIT 10`,
     [customerId],
@@ -32,8 +32,8 @@ async function listOrders(customerId: string, givenId: string) {
   // No status here, so the model has to call get_order to know it, and we know which order it talks about.
   return rows.map((o) => ({
     order_id: o.id,
-    restaurant: o.restaurant,
-    items: o.items,
+    restaurant: quoted(o.restaurant),
+    dishes: o.dishes.map(quoted),
     placed: `${duration((Date.now() - o.placed_at.getTime()) / 1000)} ago`,
     ...(o.id === givenId && { note: 'You already have the sentences about this one' }),
   }));
@@ -59,8 +59,9 @@ async function askAi(askModel: AskModel, customerId: string, input: AskInput, gi
   try {
     const reply = await askModel({
       system: SYSTEM,
-      // Emails and phone numbers don't help to answer, so they don't leave our server.
-      prompt: `Sentences about the customer's ${input.order_id ? '' : 'current '}order: ${JSON.stringify(numbered('A', given.facts))}\n\nThe customer asks: ${JSON.stringify(withoutContacts(input.question))}`,
+      // Emails and phone numbers don't help to answer, so they don't leave our server. The rest of the question
+      // does, word for word: names and illnesses too, if the customer wrote them. The API docs say so.
+      prompt: `Sentences about the customer's ${input.order_id ? '' : 'current '}order: ${JSON.stringify(numbered('A', given.facts))}\n\nThe customer asks: ${JSON.stringify(withoutPrivate(input.question))}`,
       tools: input.order_id ? [] : FIND_ORDER_TOOLS,
       runTool,
       signal: AbortSignal.timeout(timeoutMs),
@@ -91,13 +92,13 @@ export async function answerQuestion(
     const nothing = { order_id: null, status: null, eta_seconds: null, delay_reason: null };
     return { answer: "You haven't placed any orders yet.", ...nothing, source: 'template' };
   }
-  const { answer, about, source } = (askModel && input.ai && (await askAi(askModel, customerId, input, given, timeoutMs))) || {
+  const { answer, about, source } = (askModel && (await askAi(askModel, customerId, input, given, timeoutMs))) || {
     answer: templateAnswer(given.facts, input.question, !input.order_id),
     about: given,
     source: 'template' as const,
   };
   // So that a person can look up what we said, if the customer complains.
-  const said = { question: withoutContacts(input.question), answer, source };
+  const said = { question: withoutPrivate(input.question), answer, source };
   await addEvent(pool, about.id, 'SUPPORT_ANSWERED', said, customerId).catch((err: Error) =>
     console.error('Support answer not saved:', err.message),
   );

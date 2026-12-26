@@ -10,19 +10,14 @@ import { closeOffer, offerToBest, radiusKm, rank, statsOf } from './dispatch.ser
 // The safety net. It works only from what Postgres says, so it repairs anything lost when Redis
 // or a worker died, and it retries orders that found no free rider.
 
-const LONG_WAIT = "interval '15 minutes'";
-
-/**
- * Runs every second (see sweep.turns.ts). Orders waiting for over 15 minutes are included only with
- * `longWaits`, every 30 seconds: they are still retried, but can't slow down the rest.
- */
-export async function sweep({ longWaits }: { longWaits: boolean }): Promise<void> {
+/** Runs every second (see sweep.turns.ts). `thorough`, every 30 seconds, also looks for orders that go nowhere. */
+export async function sweep({ thorough }: { thorough: boolean }): Promise<void> {
   await closeOverdueOffers();
-  if (longWaits) {
+  if (thorough) {
     await giveUp();
     await reportStuckOrders();
   }
-  await retryWaitingOrders(longWaits);
+  await retryWaitingOrders();
 }
 
 /** One order that can't be handled mustn't stop the rest. The next sweep tries it again. */
@@ -43,21 +38,23 @@ async function closeOverdueOffers() {
 
 // ---------- orders that go nowhere ----------
 
+const lostNoRider = (within: string) => `NOT EXISTS (
+  SELECT 1 FROM order_events e WHERE e.order_id = orders.id AND e.type = 'RIDER_REMOVED' AND e.created_at > now() - interval '${within}')`;
+
 // Nothing waits forever. Longer than this, nobody still wants the food, and a customer who paid gets a refund.
-const GIVE_UP: { status: OrderStatus; after: string; reason: string }[] = [
-  { status: 'PLACED', after: "placed_at < now() - interval '60 minutes'", reason: 'It was not paid within an hour' },
+// `now` is SQL: /health asks the same question about 10 minutes ago.
+const GIVE_UP: { status: OrderStatus; after: (now: string) => string; reason: string }[] = [
+  { status: 'PLACED', after: (now) => `placed_at < ${now} - interval '60 minutes'`, reason: 'It was not paid within an hour' },
   {
     status: 'ACCEPTED',
     // Some kitchens plan 3 hours for a cake. Those get an hour more than we promised.
-    after: "accepted_at < now() - interval '3 hours' AND coalesce(promised_at, accepted_at) < now() - interval '1 hour'",
+    after: (now) => `accepted_at < ${now} - interval '3 hours' AND coalesce(promised_at, accepted_at) < ${now} - interval '1 hour'`,
     reason: 'The restaurant did not finish it',
   },
   {
     status: 'READY',
     // An order whose rider was just taken away gets a new chance first.
-    after: `rider_id IS NULL AND ready_at < now() - interval '2 hours' AND NOT EXISTS (
-              SELECT 1 FROM order_events e WHERE e.order_id = orders.id AND e.type = 'RIDER_REMOVED'
-                 AND e.created_at > now() - interval '2 hours')`,
+    after: (now) => `rider_id IS NULL AND ready_at < ${now} - interval '2 hours' AND ${lostNoRider('2 hours')}`,
     reason: 'We found no rider',
   },
 ];
@@ -66,7 +63,7 @@ async function giveUp() {
   for (const { status, after, reason } of GIVE_UP) {
     const tooLong = (db: pg.ClientBase | pg.Pool, id: string | null) =>
       db.query<{ id: string }>(
-        `SELECT id FROM orders WHERE status = $1 AND ${after} AND ($2::uuid IS NULL OR id = $2) LIMIT 50`,
+        `SELECT id FROM orders WHERE status = $1 AND ${after('now()')} AND ($2::uuid IS NULL OR id = $2) LIMIT 50`,
         [status, id],
       );
     await each((await tooLong(pool, null)).rows, async ({ id }) => {
@@ -81,30 +78,47 @@ async function giveUp() {
   }
 }
 
-/** Puts orders that need a person on the list of problems, once each. */
+/** Puts orders that need a person on the list of problems. */
 async function reportStuckOrders() {
   const { rows: noRider } = await pool.query<{ id: string }>(
     `INSERT INTO order_events (order_id, type)
-     SELECT o.id, 'NO_RIDER_AVAILABLE' FROM orders o
-      WHERE o.status = 'READY' AND o.rider_id IS NULL AND o.ready_at < now() - ${LONG_WAIT}
-        AND NOT EXISTS (SELECT 1 FROM order_events e WHERE e.order_id = o.id AND e.type = 'NO_RIDER_AVAILABLE')
+     SELECT id, 'NO_RIDER_AVAILABLE' FROM orders
+      WHERE status = 'READY' AND rider_id IS NULL AND ready_at < now() - interval '15 minutes' AND ${lostNoRider('15 minutes')}
+        AND NOT EXISTS (SELECT 1 FROM order_events e WHERE e.order_id = orders.id AND e.type = 'NO_RIDER_AVAILABLE')
       LIMIT 50 RETURNING order_id AS id`,
   );
   await each(noRider, ({ id }) => reportProblem('NO_RIDER_AVAILABLE', { subject: id, orderId: id }));
 
+  // Closing the problem gives the order an hour. If it is still stuck then, the alarm rings again.
   const { rows: stuck } = await pool.query<{ id: string; status: OrderStatus }>(
     `SELECT o.id, o.status FROM orders o
       WHERE o.status IN ('ACCEPTED', 'READY', 'PICKED_UP') AND o.promised_at < now() - interval '30 minutes'
-        AND NOT EXISTS (SELECT 1 FROM problems p WHERE p.kind = 'ORDER_STUCK' AND p.subject = o.id::text)
+        AND NOT EXISTS (SELECT 1 FROM problems p WHERE p.order_id = o.id AND p.kind = 'ORDER_STUCK'
+                           AND (p.resolved_at IS NULL OR p.resolved_at > now() - interval '1 hour'))
       ORDER BY o.promised_at LIMIT 50`,
   );
-  await each(stuck, ({ id, status }) => reportProblem('ORDER_STUCK', { subject: id, orderId: id, data: { status } }));
+  await each(stuck, ({ id, status }) => reportProblem('ORDER_STUCK', { subject: id, orderId: id, data: { status }, again: true }));
 }
 
-/** Is there an order that this sweep still has to serve or to give up on? */
+/**
+ * Is there an order that somebody has to watch? Every unfinished one, also while a rider carries it. After 12
+ * hours it no longer counts: by then it is on the list of problems, and the free database has to sleep some time.
+ */
 export async function hasOpenOrders(): Promise<boolean> {
   const { rowCount } = await pool.query(
-    "SELECT 1 FROM orders WHERE status IN ('PLACED', 'ACCEPTED') OR (status = 'READY' AND rider_id IS NULL) LIMIT 1",
+    `SELECT 1 FROM orders WHERE status IN ('PLACED', 'ACCEPTED', 'READY', 'PICKED_UP') AND placed_at > now() - interval '12 hours' LIMIT 1`,
+  );
+  return rowCount === 1;
+}
+
+/** For /health: food waited a minute without an offer, or an order is still open that the sweep should have ended. */
+export async function isWorkLeftUndone(): Promise<boolean> {
+  const overdue = GIVE_UP.map(({ status, after }) => `(status = '${status}' AND ${after("(now() - interval '10 minutes')")})`).join(' OR ');
+  const { rowCount } = await pool.query(
+    `SELECT 1 FROM orders
+      WHERE (status = 'READY' AND rider_id IS NULL AND ready_at < now() - interval '1 minute'
+             AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id = orders.id AND f.status = 'PENDING'))
+         OR ${overdue} LIMIT 1`,
   );
   return rowCount === 1;
 }
@@ -113,37 +127,37 @@ export async function hasOpenOrders(): Promise<boolean> {
 
 const AT_ONCE = 5; // of our 10 connections, so requests still get through
 
-async function retryWaitingOrders(longWaits: boolean) {
+async function retryWaitingOrders() {
   const { rows: waiting } = await pool.query<{ id: string; lat: number; lng: number; waited: number }>(
-    `SELECT o.id, r.lat, r.lng, extract(epoch FROM now() - o.ready_at)::float AS waited
-       FROM orders o JOIN restaurants r ON r.id = o.restaurant_id
+    `SELECT o.id, o.pickup_lat AS lat, o.pickup_lng AS lng, extract(epoch FROM now() - o.ready_at)::float AS waited
+       FROM orders o
       WHERE o.status = 'READY' AND o.rider_id IS NULL AND o.ready_at < now() - interval '1 second'
-        AND ($1 OR o.ready_at > now() - ${LONG_WAIT})
         AND NOT EXISTS (SELECT 1 FROM offers f WHERE f.order_id = o.id AND f.status = 'PENDING')
-      ORDER BY o.ready_at LIMIT 1000`,
-    [longWaits],
+      ORDER BY o.ready_at LIMIT 5000`,
   );
   if (!waiting.length) return;
 
-  // Hundreds of orders can wait at a few restaurants. Search once per place, not once per order.
-  const searches = new Map<string, NearbyRider[]>();
+  // One search in Redis for all of them. Hundreds can wait at the same restaurant, so sort riders once per place.
+  const ridersAround = await nearby(waiting, Math.max(...waiting.map((o) => radiusKm(o.waited))));
+  const perPlace = new Map<string, NearbyRider[]>();
   const ridersNear = new Map<string, NearbyRider[]>();
   for (const { id, lat, lng, waited } of waiting) {
     const km = radiusKm(waited);
     const place = `${lat},${lng},${km}`;
-    if (!searches.has(place)) searches.set(place, await nearby(lat, lng, km));
-    ridersNear.set(id, searches.get(place)!);
+    if (!perPlace.has(place)) perPlace.set(place, ridersAround({ lat, lng }, km));
+    if (perPlace.get(place)!.length) ridersNear.set(id, perPlace.get(place)!);
   }
+  if (!ridersNear.size) return;
 
   // Plan in memory, the longest wait first. Only a plan: sendOffer checks every slot again, with a lock.
-  const riderIds = [...new Set([...searches.values()].flat().map((r) => r.id))];
+  const riderIds = [...new Set([...perPlace.values()].flat().map((r) => r.id))];
   const stats = await statsOf([...ridersNear.keys()], riderIds);
   const plan: { id: string; candidates: NearbyRider[] }[] = [];
   for (const [id, near] of ridersNear) {
     const candidates = rank(id, near, stats);
     if (!candidates[0]) continue;
     plan.push({ id, candidates });
-    stats.free.set(candidates[0].id, stats.free.get(candidates[0].id)! - 1);
+    stats.riders.get(candidates[0].id)!.free -= 1;
   }
   for (let i = 0; i < plan.length; i += AT_ONCE) {
     await Promise.all(plan.slice(i, i + AT_ONCE).map((next) => each([next], ({ id, candidates }) => offerToBest(id, candidates))));
@@ -182,6 +196,6 @@ export async function repairSlots(): Promise<void> {
       );
       return done[0];
     });
-    if (repaired) await reportProblem('SLOTS_REPAIRED', { subject: id, data: repaired, reopen: true });
+    if (repaired) await reportProblem('SLOTS_REPAIRED', { subject: id, data: repaired, again: true });
   });
 }

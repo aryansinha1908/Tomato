@@ -146,29 +146,43 @@ describe('repeated events', () => {
     const [a, b] = [await makeOrder('PLACED'), await makeOrder('PLACED')];
     const id = `evt_${randomUUID()}`;
     const all = await Promise.all([send(paidEvent(a.id, { id })), send(paidEvent(b.id, { id }))]);
-    expect(all.map((r) => r.body.result).sort()).toEqual(['accepted', 'duplicate']);
+    // Not "duplicate": this money was for another order, and somebody has to find out for which one.
+    const [paid, refused] = [all.find((r) => r.status === 200)!, all.find((r) => r.status === 409)!];
+    expect([paid.body.result, refused.body.error.code]).toEqual(['accepted', 'EVENT_ID_USED']);
+    expect((await pool.query("SELECT kind FROM problems WHERE subject LIKE $1 || ' %'", [id])).rows).toEqual([{ kind: 'PAYMENT_REFUSED' }]);
   });
 });
 
 describe('signed, but not usable', () => {
-  it.each([TOTAL - 1, TOTAL + 1, 0])('the wrong amount (%i): 422, and the id can be used again', async (amount) => {
+  it.each([TOTAL - 1, TOTAL + 1, 0])('the wrong amount (%i): 422, but the money is remembered, and the right amount can follow', async (amount) => {
     const order = await makeOrder('PLACED');
     const id = `evt_${randomUUID()}`;
     const res = await send(paidEvent(order.id, { id, amount }));
     expect(res.status).toBe(422);
     expect(res.body.error.code).toBe('AMOUNT_MISMATCH');
-    expect(await read(order.id)).toEqual(untouched);
+    expect(await read(order.id)).toEqual({ status: 'PLACED', paid: false, payments: 1 });
+    const owed = async () => (await pool.query('SELECT refund_owed FROM orders WHERE id = $1', [order.id])).rows[0].refund_owed;
+    expect(await owed()).toBe(amount); // the provider has it, and the customer gets nothing for it
+    const again = await Promise.all([1, 2, 3].map(() => send(paidEvent(order.id, { id, amount }))));
+    expect(again.map((r) => r.status)).toEqual([422, 422, 422]); // still wrong, however often it comes
+    expect(await owed()).toBe(amount);
     expect((await send(paidEvent(order.id, { id }))).body.result).toBe('accepted');
+    expect(await owed()).toBe(0);
   });
 
   it('an unknown order: 404', async () => {
     expect((await send(paidEvent(randomUUID()))).status).toBe(404);
   });
 
-  it('an event type we do not handle: 200, ignored', async () => {
-    const res = await send(JSON.stringify({ id: 'evt_x', type: 'payment.refund_requested', data: { anything: true } }));
-    expect(res.status).toBe(200);
-    expect(res.body.result).toBe('ignored');
+  it('an event type we do not handle: 200, and ignored unless it is about money', async () => {
+    const id = `evt_${randomUUID()}`;
+    const other = (type: string) => send(JSON.stringify({ id, type, data: { card: '4242 4242 4242 4242' } }));
+    expect((await other('customer.updated')).body.result).toBe('ignored');
+    const res = await other('payment.disputed');
+    expect([res.status, res.body.result]).toEqual([200, 'reported']);
+    const { rows } = await pool.query('SELECT kind, data FROM problems WHERE subject = $1', [id]);
+    expect(rows).toMatchObject([{ kind: 'PAYMENT_UNHANDLED' }]);
+    expect(JSON.stringify(rows)).not.toContain('4242'); // only what we need, never the whole event
   });
 
   it.each([
@@ -223,18 +237,26 @@ describe('payment and cancellation', () => {
 
 describe('money that went wrong is never forgotten', () => {
   const problemsOf = async (subject: string) =>
-    (await pool.query('SELECT kind, order_id, data FROM problems WHERE subject = $1', [subject])).rows;
+    (await pool.query("SELECT kind, order_id, data FROM problems WHERE subject = $1 OR subject LIKE $1 || ' %' ORDER BY id", [subject])).rows;
   beforeEach(() => void vi.spyOn(console, 'error').mockImplementation(() => {}));
   afterEach(() => void vi.restoreAllMocks());
 
-  it('a wrong amount is refused, and a person can see it. Once, however often it is sent', async () => {
+  it('a wrong amount is refused, owed back, and a person can see it. Once, however often it is sent', async () => {
     const order = await makeOrder('PLACED');
     const id = `evt_${randomUUID()}`;
-    for (let i = 0; i < 3; i++) expect((await send(paidEvent(order.id, { id, amount: 1 }))).status).toBe(422);
-    const found = await problemsOf(id);
-    expect(found).toHaveLength(1);
-    expect(found[0]).toMatchObject({ kind: 'PAYMENT_REFUSED', order_id: order.id, data: { event: { data: { amount: 1 } } } });
+    expect((await send(paidEvent(order.id, { id, amount: 100 }))).status).toBe(422);
+    for (let i = 0; i < 2; i++) expect((await send(paidEvent(order.id, { id, amount: 100 }))).status).toBe(422);
+    expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_REFUSED', order_id: order.id, data: { amount: 100 } }]);
+    expect(await problemsOf(order.id)).toMatchObject([{ kind: 'REFUND_DUE', data: { amount: 100 } }]);
     expect(console.error).toHaveBeenCalledWith('ALERT:', expect.stringContaining(id));
+  });
+
+  it('a wrong and a right payment: the order goes on, and the wrong one is still owed back', async () => {
+    const order = await makeOrder('PLACED');
+    await send(paidEvent(order.id, { amount: 100 }));
+    expect((await send(paidEvent(order.id))).body.result).toBe('accepted');
+    const { body } = await call('GET', `/api/orders/${order.id}`, { token: order.customer.token });
+    expect(body).toMatchObject({ status: 'ACCEPTED', refund_owed: 100 });
   });
 
   it('a payment for an order nobody knows', async () => {
@@ -250,12 +272,13 @@ describe('money that went wrong is never forgotten', () => {
     expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_REFUSED', order_id: order.id }]);
   });
 
-  it('a failed payment', async () => {
+  it('a failed payment is part of the history, so support can say so. Nobody is alarmed: cards fail all day', async () => {
     const order = await makeOrder('PLACED');
     const id = `evt_${randomUUID()}`;
     const res = await send(JSON.stringify({ id, type: 'payment.failed', data: { order_id: order.id, amount: TOTAL } }));
     expect([res.status, res.body.result]).toEqual([200, 'failed']);
-    expect(await problemsOf(id)).toMatchObject([{ kind: 'PAYMENT_FAILED', order_id: order.id }]);
+    expect(await problemsOf(id)).toEqual([]);
+    expect(await eventTypes(order.id)).toEqual(['PAYMENT_FAILED']);
     expect(await read(order.id)).toEqual(untouched);
   });
 

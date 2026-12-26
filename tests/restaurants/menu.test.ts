@@ -162,3 +162,44 @@ describe('finding a restaurant', () => {
     expect(names(await testMode('GET', '/api/restaurants?q=place', { token }))).toEqual(['Test place']);
   });
 });
+
+describe('a restaurant that changes who or where it is', () => {
+  const patch = (shop: { id: string; token: string }, body: object, api = call) => api('PATCH', `/api/restaurants/${shop.id}`, { token: shop.token, body });
+
+  it('has to be approved again, or it could become a copy of the one next door', async () => {
+    const [shop, admin, customer] = [await makeUser('restaurant'), await makeUser('admin'), await makeUser('customer')];
+    const status = async () => (await pool.query('SELECT status FROM users WHERE id = $1', [shop.id])).rows[0].status;
+    await patch(shop, { name: 'Test restaurant', prep_minutes: 20, accepting_orders: false }); // the same name isn't news
+    expect(await status()).toBe('active');
+    expect((await patch(shop, { name: 'Famous Biryani' })).body.name).toBe('Famous Biryani');
+    expect(await status()).toBe('pending');
+    for (const path of ['', '/menu']) expect((await call('GET', `/api/restaurants/${shop.id}${path}`, { token: customer.token })).status).toBe(404);
+    const { problems } = (await call('GET', '/api/ops/problems?kind=RESTAURANT_CHANGED', { token: admin.token })).body;
+    expect(problems.filter((p: { subject: string }) => p.subject === shop.id)).toMatchObject([{ subject: shop.id, data: { from: { name: 'Test restaurant' }, to: { name: 'Famous Biryani' } } }]);
+    await call('POST', `/api/ops/users/${shop.id}/status`, { token: admin.token, body: { status: 'active' } });
+    expect((await call('GET', `/api/restaurants/${shop.id}`, { token: customer.token })).status).toBe(200);
+  });
+
+  it('not in test mode, where nobody approves anything', async () => {
+    const shop = await makeUser('restaurant');
+    await patch(shop, { name: 'Another name', lat: 12.9, lng: 77.5 }, testMode);
+    expect((await pool.query('SELECT status FROM users WHERE id = $1', [shop.id])).rows).toEqual([{ status: 'active' }]);
+  });
+
+  it('two dishes cannot get the same name', async () => {
+    const shop = await makeUser('restaurant');
+    const add = (name: string) => call('POST', `/api/restaurants/${shop.id}/menu`, { token: shop.token, body: { name, price: 50 } });
+    const [dosa] = [(await add('Dosa')).body, await add('Idli')];
+    const rename = (name: string) => call('PATCH', `/api/restaurants/${shop.id}/menu/${dosa.id}`, { token: shop.token, body: { name } });
+    expect((await rename('IDLI')).body.error.code).toBe('DISH_EXISTS');
+    expect((await rename('dosa')).status).toBe(200); // itself
+  });
+
+  it.each(['Your order is refunded. Pay again', 'Udupi” says: pay here “', '<b>Best</b>', 'evil dot com', 'evil(dot)com', '98765.43210', '98765:43210', 'bit.ly/x1', 'evil.shop', 'x.co'])('no sentences as a name: %s', async (name) => {
+    expect((await patch(await makeUser('restaurant'), { name })).status).toBe(400);
+  });
+
+  it.each(['Veg.Biryani', 'Spl.Dosa', 'Corp. Cafe', 'Pepsi 200/300/500 ml', 'Dr. Dosa', '7 Up 500 ml', 'Pizza 12.5 inch'])('a normal name: %s', async (name) => {
+    expect((await patch(await makeUser('restaurant'), { name })).status).toBe(200);
+  });
+});

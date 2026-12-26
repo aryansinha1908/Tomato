@@ -1,15 +1,28 @@
 import { Router } from 'express';
 import { currentUser, requireAuth, requireAuthOrTicket } from '../../api/middleware/auth.js';
+import { ApiError } from '../../shared/errors.js';
 import { idParams, validate } from '../../shared/validation.js';
+import { checkAccess } from '../auth/access.js';
 import { signTicket } from '../auth/token.js';
 import { isOver, loadTracked, track } from './tracking.service.js';
 
 export type TrackingOptions = { heartbeatMs?: number; maxMs?: number };
 
-// Every open stream costs memory and a query every few seconds.
-const MAX_STREAMS = 10; // of one user on one order, in this process
+// Every open stream costs memory and a query every few seconds, so there is a limit per process.
+const MAX_PER_ORDER = 10; // of one user
+const MAX_PER_USER = { real: 30, test: 1_000 }; // a simulation may watch all of its orders with one customer
 const MAX_UNREAD_BYTES = 1_000_000;
-const streams = new Map<string, Set<AbortController>>(); // the oldest first
+type Stream = { orderId: string; end: () => void };
+const streams = new Map<string, Set<Stream>>(); // by user, the oldest first
+
+/** Ends the oldest one instead of refusing the new one. It may be a view that was closed without telling us. */
+function makeRoom(mine: Set<Stream>, orderId: string, max: number): void {
+  const same = [...mine].filter((s) => s.orderId === orderId);
+  const oldest = same.length >= MAX_PER_ORDER ? same[0] : mine.size >= max ? [...mine][0] : undefined;
+  if (!oldest) return;
+  mine.delete(oldest);
+  oldest.end();
+}
 
 /** Vercel cuts a response after 5 minutes. Ending it ourselves at 4.5 lets the client reconnect cleanly. */
 export function trackingRoutes({ heartbeatMs = 15_000, maxMs = 270_000 }: TrackingOptions = {}) {
@@ -20,7 +33,7 @@ export function trackingRoutes({ heartbeatMs = 15_000, maxMs = 270_000 }: Tracki
     const { id } = validate(idParams, req.params);
     const user = currentUser(req);
     await loadTracked(user, id); // throws a normal 403 or 404
-    const ticket = signTicket(user, req.tokenVersion!, id);
+    const ticket = signTicket(user, req.login!, id);
     res.status(201).json({ ticket, url: `/api/orders/${id}/track?ticket=${ticket}`, expires_in: 3_600 });
   });
 
@@ -38,16 +51,13 @@ export function trackingRoutes({ heartbeatMs = 15_000, maxMs = 270_000 }: Tracki
 
     const gone = new AbortController();
     res.on('close', () => gone.abort());
-    const key = `${currentUser(req).id} ${id}`;
-    const mine = streams.get(key) ?? new Set();
-    streams.set(key, mine);
-    if (mine.size >= MAX_STREAMS) {
-      // Ends the oldest instead of refusing the new one. It may be a view that was closed without telling us.
-      const [oldest] = mine;
-      mine.delete(oldest!);
-      oldest!.abort();
-    }
-    mine.add(gone);
+    const user = currentUser(req);
+    const mine = streams.get(user.id) ?? new Set();
+    streams.set(user.id, mine);
+    makeRoom(mine, id, req.app.locals.testMode ? MAX_PER_USER.test : MAX_PER_USER.real);
+    // Ended to make room: it may come back, but not at once, or the open views would throw each other out forever.
+    const stream = { orderId: id, end: () => (res.write('retry: 60000\n\n'), gone.abort()) };
+    mine.add(stream);
 
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
@@ -65,17 +75,20 @@ export function trackingRoutes({ heartbeatMs = 15_000, maxMs = 270_000 }: Tracki
             // They stopped reading, and everything unread is kept in our memory. They can reconnect.
             if (res.writableLength > MAX_UNREAD_BYTES) res.destroy();
           },
-          heartbeat: () => res.write(': still here\n\n'),
+          heartbeat: async () => {
+            await checkAccess(user.id, req.login!, req.app.locals.testMode); // logged out or blocked: this view ends too
+            res.write(': still here\n\n');
+          },
         },
         AbortSignal.any([gone.signal, AbortSignal.timeout(maxMs)]),
         heartbeatMs,
       );
     } catch (err) {
       // Too late for an error response. The client reconnects and gets a fresh snapshot.
-      console.error(`Tracking ${id}:`, err);
+      if (!(err instanceof ApiError)) console.error(`Tracking ${id}:`, err);
     } finally {
-      mine.delete(gone);
-      if (!mine.size) streams.delete(key);
+      mine.delete(stream);
+      if (!mine.size && streams.get(user.id) === mine) streams.delete(user.id);
     }
     res.end();
   });

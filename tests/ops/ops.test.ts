@@ -57,6 +57,7 @@ describe('the list of problems', () => {
 });
 
 describe('was the rider really there?', () => {
+  const at = (rider: Actor, lat: number, lng: number) => savePing(rider.id, lat, lng, { check: false });
   const move = (order: { id: string; rider: Actor }, status: string) => post(order.rider, `/api/orders/${order.id}/status`, { status });
   const evidence = async (orderId: string) =>
     (await pool.query("SELECT data FROM order_events WHERE order_id = $1 AND type = 'STATUS_CHANGED' ORDER BY id DESC LIMIT 1", [orderId])).rows[0].data;
@@ -64,9 +65,9 @@ describe('was the rider really there?', () => {
 
   it('at the door: written down, and nothing to look at', async () => {
     const order = await makeOrder('READY', { offer: 'ACCEPTED' });
-    await savePing(order.rider.id, 12.97, 77.59); // the restaurant
+    await at(order.rider, 12.97, 77.59); // the restaurant
     await move(order, 'PICKED_UP');
-    await savePing(order.rider.id, 12.9801, 77.6); // 11 m from the customer
+    await at(order.rider, 12.9801, 77.6); // 11 m from the customer
     await move(order, 'DELIVERED');
     expect((await evidence(order.id)).rider_distance_m).toBeLessThan(20);
     expect(await problems(order.id)).toEqual([]);
@@ -74,18 +75,18 @@ describe('was the rider really there?', () => {
 
   it('"delivered" from the restaurant, or without a signal: allowed, but someone is told', async () => {
     const [far, silent] = [await makeOrder('PICKED_UP'), await makeOrder('PICKED_UP')];
-    await savePing(far.rider.id, 12.97, 77.59);
+    await at(far.rider, 12.97, 77.59);
     expect((await move(far, 'DELIVERED')).status).toBe(200);
     expect((await evidence(far.id)).rider_distance_m).toBeGreaterThan(1_500);
-    expect(await problems(far.id)).toEqual([`${far.id} DELIVERED`]);
+    expect(await problems(far.id)).toEqual([`${far.id} DELIVERED ${far.rider.id}`]);
     expect((await move(silent, 'DELIVERED')).status).toBe(200);
     expect((await evidence(silent.id)).rider_distance_m).toBeNull();
-    expect(await problems(silent.id)).toEqual([`${silent.id} DELIVERED`]);
+    expect(await problems(silent.id)).toEqual([`${silent.id} DELIVERED ${silent.rider.id}`]);
   });
 
   it('when Redis is down we know nothing, so nobody is accused', async () => {
     const order = await makeOrder('PICKED_UP');
-    vi.spyOn(redis, 'geopos').mockRejectedValue(new Error('down'));
+    vi.spyOn(redis, 'hmget').mockRejectedValue(new Error('down'));
     expect((await move(order, 'DELIVERED')).status).toBe(200);
     expect(await evidence(order.id)).not.toHaveProperty('rider_distance_m');
     expect(await problems(order.id)).toEqual([]);
@@ -125,9 +126,71 @@ describe('refunds', () => {
 
   it('money that went back before the order was cancelled is not owed again', async () => {
     const order = await makeOrder('ACCEPTED');
-    await post(order.admin, `/api/ops/orders/${order.id}/refund`, { refund_id: `${order.id}-1`, amount: 100 });
+    const early = { refund_id: `${order.id}-1`, amount: 100 };
+    expect((await post(order.admin, `/api/ops/orders/${order.id}/refund`, early)).body.error.code).toBe('REFUND_NOT_OWED');
+    expect((await post(order.admin, `/api/ops/orders/${order.id}/refund`, { ...early, goodwill: true })).body).toMatchObject({ refund_owed: 0, refunded: 100 });
     expect((await post(order.admin, `/api/orders/${order.id}/status`, { status: 'CANCELLED' })).body).toMatchObject({ refund_owed: 140, refunded: 100 });
     expect((await post(order.admin, `/api/ops/orders/${order.id}/refund`, { refund_id: `${order.id}-2`, amount: 140 })).body).toMatchObject({ refund_due: false });
+  });
+});
+
+describe('refunds, after the second review', () => {
+  const open = async (admin: Actor, orderId: string) =>
+    (await get(admin, '/api/ops/problems?kind=REFUND_DUE&limit=100')).problems.filter((p: { order_id: string }) => p.order_id === orderId);
+
+  it('money we owe is on the list of problems until it is written down', async () => {
+    const order = await makeOrder('ACCEPTED');
+    await post(order.admin, `/api/orders/${order.id}/status`, { status: 'CANCELLED' });
+    expect(await open(order.admin, order.id)).toMatchObject([{ data: { amount: 240 } }]);
+    await post(order.admin, `/api/ops/orders/${order.id}/refund`, { refund_id: `${order.id}-1`, amount: 100 });
+    expect(await open(order.admin, order.id)).toMatchObject([{ data: { amount: 140 } }]);
+    await post(order.admin, `/api/ops/orders/${order.id}/refund`, { refund_id: `${order.id}-2`, amount: 140 });
+    expect(await open(order.admin, order.id)).toEqual([]);
+  });
+
+  it('one written down for the wrong order can be taken back, and used for the right one', async () => {
+    const [wrong, right] = [await makeOrder('CANCELLED'), await makeOrder('CANCELLED')];
+    const path = `/api/ops/orders/${wrong.id}/refund`;
+    const refund = { refund_id: `re ${wrong.id}/1`, amount: 240 };
+    expect((await post(wrong.admin, path, refund)).body.refund_owed).toBe(0);
+    const remove = () => call('DELETE', `${path}/${encodeURIComponent(refund.refund_id)}`, { token: wrong.admin.token });
+    expect((await remove()).body).toMatchObject({ refund_owed: 240, refunded: 0 });
+    expect(await open(wrong.admin, wrong.id)).toHaveLength(1);
+    expect((await remove()).body.error.code).toBe('REFUND_NOT_FOUND');
+    expect((await post(wrong.admin, `/api/ops/orders/${right.id}/refund`, refund)).body.refund_owed).toBe(0);
+    expect(await eventTypes(wrong.id)).toEqual(['REFUNDED', 'REFUND_REMOVED']);
+  });
+});
+
+describe('who did what', () => {
+  it('the history of an account names the admin', async () => {
+    const [admin, rider] = [await makeUser('admin'), await makeUser('rider', { status: 'pending' })];
+    await post(admin, `/api/ops/users/${rider.id}/status`, { status: 'active' });
+    await post(admin, `/api/ops/users/${rider.id}/status`, { status: 'blocked' });
+    expect((await get(admin, `/api/ops/users/${rider.id}/history`)).events).toMatchObject([
+      { actor_id: admin.id, data: { from: 'active', to: 'blocked' } }, { actor_id: admin.id, data: { from: 'pending', to: 'active' } },
+    ]);
+  });
+
+  it('the newest part of a long history comes first, and leads to the rest', async () => {
+    const { id, admin } = await makeOrder('ACCEPTED');
+    await pool.query("INSERT INTO order_events (order_id, type, data) SELECT $1, 'SUPPORT_ANSWERED', jsonb_build_object('n', n) FROM generate_series(1, 520) n", [id]);
+    const numbers = (page: { events: { data: { n: number } }[] }) => [page.events[0]!.data.n, page.events.at(-1)!.data.n];
+    const newest = await get(admin, `/api/ops/orders/${id}/history`);
+    expect(numbers(newest)).toEqual([21, 520]);
+    const older = await get(admin, `/api/ops/orders/${id}/history?before=${newest.next}`);
+    expect([numbers(older), older.next]).toEqual([[1, 20], null]);
+  });
+
+  it('the numbers of the last 24 hours', async () => {
+    const order = await makeOrder('DELIVERED');
+    await pool.query("UPDATE orders SET accepted_at = now() - interval '40 minutes', ready_at = now() - interval '20 minutes', assigned_at = now() - interval '18 minutes', delivered_at = now(), promised_at = now() - interval '5 minutes' WHERE id = $1", [order.id]);
+    const stats = await get(order.admin, '/api/ops/stats');
+    expect(stats.placed).toBeGreaterThan(0);
+    expect(stats.delivered_late).toBeGreaterThan(0);
+    expect(stats.find_rider_seconds.slowest_5_percent).toBeGreaterThan(0);
+    expect(stats.delivery_seconds.slowest_5_percent).toBeLessThanOrEqual(2_400);
+    expect((await call('GET', '/api/ops/stats', { token: order.customer.token })).status).toBe(403);
   });
 });
 

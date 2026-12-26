@@ -10,6 +10,12 @@ export const latitude = z.number().min(-85.05).max(85.05);
 export const longitude = z.number().min(-180).max(180);
 export const point = z.object({ lat: latitude, lng: longitude });
 
+/** A moment, in years that Postgres and people understand. */
+export const moment = z.iso.datetime({ offset: true }).refine((t) => {
+  const year = new Date(t).getUTCFullYear();
+  return year >= 2000 && year < 2100;
+}, 'Not between the years 2000 and 2100');
+
 export const isObject = (v: unknown): v is Record<string, unknown> =>
   typeof v === 'object' && v !== null && !Array.isArray(v);
 

@@ -1,3 +1,4 @@
+import { setTimeout as sleep } from 'node:timers/promises';
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../../src/api/app.js';
 import { pool } from '../../src/infra/postgres.js';
@@ -5,7 +6,7 @@ import { redis, subscriber } from '../../src/infra/redis.js';
 import { acceptOffer } from '../../src/modules/dispatch/offer.service.js';
 import { savePing } from '../../src/modules/locations/location.store.js';
 import { announceOrderChanges } from '../../src/modules/tracking/tracking.channel.js';
-import { SHOP } from '../helpers/dispatch.js';
+import { SHOP, silentFor } from '../helpers/dispatch.js';
 import { makeOrder, makeUser } from '../helpers/fixtures.js';
 import { serve } from '../helpers/server.js';
 import { openStream } from '../helpers/stream.js';
@@ -23,7 +24,7 @@ afterEach(() => {
 const path = (orderId: string) => `/api/orders/${orderId}/track`;
 const move = (orderId: string, token: string, status: string) =>
   slow('POST', `/api/orders/${orderId}/status`, { token, body: { status } });
-const ping = (riderId: string, km: number) => savePing(riderId, SHOP.lat + km / 111.195, SHOP.lng);
+const ping = (riderId: string, km: number) => savePing(riderId, SHOP.lat + km / 111.195, SHOP.lng, { check: false });
 const subscriptions = async (channel: string) => ((await redis.pubsub('NUMSUB', channel)) as [string, number])[1];
 const offerOf = async (orderId: string) =>
   (await pool.query<{ id: string }>('SELECT id FROM offers WHERE order_id = $1', [orderId])).rows[0]!.id;
@@ -157,7 +158,7 @@ describe('when things go wrong', () => {
   it('works without Redis: no rider position, but the status', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     vi.spyOn(subscriber, 'subscribe').mockReturnValue(new Promise(() => {}) as never); // never answers
-    vi.spyOn(redis, 'geopos').mockRejectedValue(new Error('down'));
+    vi.spyOn(redis, 'hmget').mockRejectedValue(new Error('down'));
     const order = await makeOrder('READY', { offer: 'ACCEPTED' });
     const s = await openStream(quick.url(path(order.id)), order.customer.token);
     expect(await s.next((e) => e.type === 'snapshot')).toMatchObject({ location: null, rider_online: false });
@@ -216,13 +217,18 @@ describe('reconnecting', () => {
 
 it('accepting an order sets the promised time once', async () => {
   const order = await makeOrder('PLACED', { paid: true });
-  const accepted = (await move(order.id, order.restaurant.token, 'ACCEPTED')).body;
+  await move(order.id, order.restaurant.token, 'ACCEPTED');
+  const accepted = (await slow('GET', `/api/orders/${order.id}`, { token: order.customer.token })).body;
   // 15 min prep + 2 min finding a rider up to 3 km away + 2 min handover + 4.5 km at 25 km/h, with 30% extra for real roads
   const minutes = (Date.parse(accepted.promised_at) - Date.parse(accepted.accepted_at)) / 60_000;
-  expect(minutes).toBeGreaterThan(32);
-  expect(minutes).toBeLessThan(34);
-  expect((await move(order.id, order.restaurant.token, 'READY')).body.promised_at).toBe(accepted.promised_at);
+  // is almost 33. Rounded up to 5 minutes, because the exact time would tell how far away the customer lives.
+  expect(minutes).toBeCloseTo(35, 2);
+  expect((await move(order.id, order.restaurant.token, 'READY')).body.promised_at).toBeNull(); // not even that
+  expect((await slow('GET', `/api/orders/${order.id}`, { token: order.customer.token })).body.promised_at).toBe(accepted.promised_at);
 });
+
+const at = (km: number) => (e: { type: string; location: { lat: number } | null }) =>
+  e.type === 'location' && Math.abs(e.location!.lat - (SHOP.lat + km / 111.195)) < 1e-6;
 
 describe('who may see where the rider is', () => {
   /** Two orders on one rider: the second customer lives 5 km north of the first. */
@@ -231,8 +237,6 @@ describe('who may see where the rider is', () => {
     await pool.query('UPDATE orders SET rider_id = $2, drop_lat = $3, drop_lng = $4 WHERE id = $1', [other.id, mine.rider.id, SHOP.lat + 5 / 111.195, SHOP.lng]);
     return { mine, other };
   }
-  const at = (km: number) => (e: { type: string; location: { lat: number } | null }) =>
-    e.type === 'location' && Math.abs(e.location!.lat - (SHOP.lat + km / 111.195)) < 1e-6;
 
   it('not at the door of another customer', async () => {
     const { mine, other } = await twoOrders();
@@ -242,7 +246,8 @@ describe('who may see where the rider is', () => {
     await admin.next((e) => e.type === 'snapshot');
     await ping(mine.rider.id, 4.9); // 100 m from the other home
     await admin.next(at(4.9));
-    await customer.next((e) => e.type === 'eta' && e.location === null); // still learns that it takes longer
+    const gone = await customer.next((e) => e.type === 'eta' && e.location === null);
+    expect(gone.eta_at).toBe(customer.events[0]!.eta_at); // a new estimate would tell how far away the rider is
     await ping(mine.rider.id, 4);
     await customer.next(at(4));
     expect(customer.events.some(at(4.9))).toBe(false);
@@ -311,4 +316,101 @@ it('one user can only have 10 streams of an order open: the 11th ends the oldest
   await oldest.ended();
   await move(order.id, order.restaurant.token, 'READY');
   await Promise.all(others.map((stream) => stream.next((e) => e.status === 'READY'))); // these go on
+});
+
+describe('what the second review found', () => {
+  it('a restaurant learns when the rider reaches it, and nothing about the customer', async () => {
+    const order = await makeOrder('READY', { offer: 'ACCEPTED' });
+    await ping(order.rider.id, 1);
+    const s = await openStream(slow.url(path(order.id)), order.restaurant.token);
+    const { eta_seconds } = await s.next((e) => e.type === 'snapshot');
+    expect(eta_seconds).toBeGreaterThan(150); // 1 km with 30% extra at 25 km/h is 187 s
+    expect(eta_seconds).toBeLessThan(200);
+    await move(order.id, order.rider.token, 'PICKED_UP');
+    expect(await s.next((e) => e.status === 'PICKED_UP')).toMatchObject({ location: null, eta_seconds: null, eta_at: null });
+  });
+
+  it('two customers in the same street do not see the rider at each other\'s door', async () => {
+    const [mine, other] = [await makeOrder('PICKED_UP'), await makeOrder('PICKED_UP')];
+    const home = async (id: string, km: number) =>
+      pool.query('UPDATE orders SET rider_id = $2, drop_lat = $3, drop_lng = $4 WHERE id = $1', [id, mine.rider.id, SHOP.lat + km / 111.195, SHOP.lng]);
+    await home(mine.id, 3);
+    await home(other.id, 3.2);
+    const seen = async (km: number) => {
+      await ping(mine.rider.id, km);
+      const s = await openStream(slow.url(path(mine.id)), mine.customer.token);
+      const { location } = await s.next((e) => e.type === 'snapshot');
+      s.close();
+      return location !== null;
+    };
+    expect([await seen(3.19), await seen(3), await seen(1)]).toEqual([false, true, true]);
+  });
+
+  it('a customer with several orders on one rider sees the rider, also at their own door', async () => {
+    const [first, second] = [await makeOrder('PICKED_UP'), await makeOrder('PICKED_UP')];
+    const same = async (column: string, value: string) => pool.query(`UPDATE orders SET ${column} = $2 WHERE id = $1`, [second.id, value]);
+    await same('rider_id', first.rider.id);
+    await pool.query('UPDATE orders SET drop_lat = $2, drop_lng = $3 WHERE id = ANY($1::uuid[])', [[first.id, second.id], SHOP.lat + 3 / 111.195, SHOP.lng]);
+    const seen = async (km: number) => {
+      await ping(first.rider.id, km);
+      const s = await openStream(slow.url(path(first.id)), first.customer.token);
+      const { location } = await s.next((e) => e.type === 'snapshot');
+      s.close();
+      return location !== null;
+    };
+    expect([await seen(2.9), await seen(3)]).toEqual([true, true]); // another customer, but the same door
+    await pool.query('UPDATE orders SET drop_lat = $2 WHERE id = $1', [second.id, SHOP.lat + 4 / 111.195]);
+    expect(await seen(4)).toBe(false); // another customer, elsewhere
+    await same('customer_id', first.customer.id);
+    expect(await seen(4)).toBe(true); // their own second order
+  });
+
+  it('a ping that arrives while the stream is busy is not lost', async () => {
+    const order = await makeOrder('PICKED_UP');
+    await ping(order.rider.id, 3);
+    // The question for other homes takes long, and the rider pings again in the meantime.
+    const query = pool.query.bind(pool) as (...args: unknown[]) => Promise<unknown>;
+    let asked = 0;
+    vi.spyOn(pool, 'query').mockImplementation((async (...args: unknown[]) => {
+      if (String(args[0]).includes("status = 'DELIVERED' AND delivered_at >") && ++asked === 2) {
+        await ping(order.rider.id, 1);
+        await sleep(200);
+      }
+      return query(...args);
+    }) as never);
+    const s = await openStream(slow.url(path(order.id)), order.customer.token);
+    await s.next((e) => e.type === 'snapshot');
+    const now = Date.now;
+    vi.spyOn(Date, 'now').mockImplementation(() => now() + 11_000); // so that it asks again
+    await ping(order.rider.id, 2);
+    await s.next(at(1));
+    expect(asked).toBeGreaterThanOrEqual(2);
+  });
+
+  it('an old position is not used for the arrival time', async () => {
+    const order = await makeOrder('PICKED_UP');
+    await ping(order.rider.id, 200); // 200 km away, but an hour ago
+    await silentFor(order.rider.id, 3_600);
+    const s = await openStream(slow.url(path(order.id)), order.customer.token);
+    expect((await s.next((e) => e.type === 'snapshot')).eta_seconds).toBeLessThan(1_800);
+  });
+
+  it('ends for whoever is blocked or logs out, at the next heartbeat', async () => {
+    const [a, b] = [await makeOrder('ACCEPTED'), await makeOrder('ACCEPTED')];
+    const streams = await Promise.all([a, b].map((o) => openStream(quick.url(path(o.id)), o.customer.token)));
+    await Promise.all(streams.map((s) => s.next((e) => e.type === 'snapshot')));
+    await slow('POST', `/api/ops/users/${a.customer.id}/status`, { token: a.admin.token, body: { status: 'blocked' } });
+    await slow('POST', '/api/auth/logout', { token: b.customer.token, body: { everywhere: true } });
+    await Promise.all(streams.map((s) => s.ended(2_000)));
+  });
+
+  it('food that got lost: the customer sees that it is cooked again', async () => {
+    const order = await makeOrder('PICKED_UP');
+    const s = await openStream(slow.url(path(order.id)), order.customer.token);
+    await s.next((e) => e.type === 'snapshot');
+    await slow('POST', `/api/orders/${order.id}/unassign`, { token: order.admin.token });
+    const again = await s.next((e) => e.status === 'ACCEPTED');
+    expect(again).toMatchObject({ rider_id: null, location: null });
+    expect(again.eta_seconds).toBeGreaterThan(15 * 60); // the whole cooking time
+  });
 });
